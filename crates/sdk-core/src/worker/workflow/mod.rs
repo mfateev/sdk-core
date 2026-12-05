@@ -61,7 +61,10 @@ use std::{
     ops::DerefMut,
     rc::Rc,
     result,
-    sync::{Arc, atomic, atomic::AtomicBool},
+    sync::{
+        Arc, atomic,
+        atomic::{AtomicBool, AtomicU64},
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -162,6 +165,22 @@ pub(crate) struct Workflows {
 }
 
 type PrecommitActivityRoutes = Arc<parking_lot::Mutex<HashMap<TaskToken, PrecommitActivityRoute>>>;
+
+/// Source of the unique part of precommit activity task tokens. Routes outlive the Workflow Task
+/// (and even the cached run) that started them once they are bound to a server token, so a token
+/// derived from per-task or per-run state could be handed out again while an older route still
+/// holds it. A process-wide counter cannot repeat.
+static NEXT_PRECOMMIT_ACTIVITY_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn new_precommit_activity_token(run_id: &str) -> TaskToken {
+    let mut bytes = run_id.as_bytes().to_vec();
+    bytes.extend(
+        NEXT_PRECOMMIT_ACTIVITY_TOKEN
+            .fetch_add(1, atomic::Ordering::Relaxed)
+            .to_le_bytes(),
+    );
+    TaskToken::new_precommit_activity_token(bytes)
+}
 
 struct PrecommitActivityRoute {
     run_id: String,

@@ -1286,9 +1286,7 @@ impl ManagedRun {
                 ),
                 ..Default::default()
             })?;
-            let mut token_bytes = run_id.as_bytes().to_vec();
-            token_bytes.extend(position.to_le_bytes());
-            let local_token = TaskToken::new_precommit_activity_token(token_bytes);
+            let local_token = super::new_precommit_activity_token(&run_id);
             let (token_binding, _) = tokio::sync::watch::channel(None);
             let now: Timestamp = SystemTime::now().into();
             let poll_response = PollActivityTaskQueueResponse {
