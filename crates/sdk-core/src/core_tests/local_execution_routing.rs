@@ -412,3 +412,59 @@ async fn local_retry_attempt_gets_its_own_token() {
     .await;
     assert_eq!(*resolved.lock(), vec![(1, b"A".to_vec())]);
 }
+
+/// A server that does not adopt a handed-off activity (eager limit, ignored handoff) never sends
+/// a token for it. Completing that activity must not wait for one forever.
+#[tokio::test]
+async fn result_of_activity_the_server_did_not_adopt_does_not_hang() {
+    let mut t = TestHistoryBuilder::default();
+    t.add_wfe_started_with_wft_timeout(Duration::from_millis(500));
+    t.add_full_wf_task();
+    t.add_workflow_execution_completed();
+
+    let mut mock = mock_worker_client_with_capabilities(ordered_capabilities());
+    mock.expect_complete_activity_task().never();
+    let wft_completed = Arc::new(tokio::sync::Notify::new());
+    let wft_completed_c = wft_completed.clone();
+    let mut polls = MockPollCfg::from_resp_batches("wfid", t, [ResponseType::ToTaskNum(1)], mock);
+    polls.completion_mock_fn = Some(Box::new(move |completion: &WorkflowTaskCompletion| {
+        assert!(completion.pending_activities[0].running_locally);
+        wft_completed_c.notify_one();
+        // No activity task for A: the server keeps the activity for itself.
+        Ok(Default::default())
+    }));
+    polls.activity_responses = Some(vec![]);
+    polls.make_poll_stream_interminable = true;
+    let mut mocks = build_mock_pollers(polls);
+    mocks.worker_cfg(|cfg| cfg.max_cached_workflows = 2);
+    let core = mock_worker(mocks);
+
+    with_workflow(
+        &core,
+        |activation| {
+            if has_job(activation, is_start) {
+                vec![local_schedule(1, "A")]
+            } else {
+                vec![]
+            }
+        },
+        async {
+            let task = poll_activity(&core).await;
+            // The budget flush completes the task with A still running.
+            tokio::time::timeout(STEP_TIMEOUT, wft_completed.notified())
+                .await
+                .expect("workflow task was never completed");
+            complete_activity(
+                &core,
+                task.task_token,
+                ActivityExecutionResult::ok("A".into()),
+            )
+            .await;
+        },
+    )
+    .await;
+    assert_eq!(
+        core.workflows().unwrap().precommit_activity_route_count(),
+        0
+    );
+}

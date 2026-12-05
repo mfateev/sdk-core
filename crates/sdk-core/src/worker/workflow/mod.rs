@@ -166,6 +166,17 @@ pub(crate) struct Workflows {
 
 type PrecommitActivityRoutes = Arc<parking_lot::Mutex<HashMap<TaskToken, PrecommitActivityRoute>>>;
 
+/// A route is dropped once its Workflow Task ends without the server adopting the activity (the
+/// server ignored the handoff, the completion failed, or the run was evicted first). The server
+/// then has no started attempt this result could complete, and owns scheduling the activity.
+fn warn_route_dropped(task_token: &TaskToken) {
+    warn!(
+        %task_token,
+        "Discarding precommit activity result: the server did not take over the activity when \
+         the workflow task that started it ended"
+    );
+}
+
 /// Source of the unique part of precommit activity task tokens. Routes outlive the Workflow Task
 /// (and even the cached run) that started them once they are bound to a server token, so a token
 /// derived from per-task or per-run state could be handed out again while an older route still
@@ -588,9 +599,6 @@ impl Workflows {
                             if response.reset_history_event_id > 0 {
                                 reset_last_started_to = Some(response.reset_history_event_id);
                             }
-                            if let Some(wft) = response.workflow_task {
-                                *wft_from_complete = Some(validate_wft(wft)?);
-                            }
                             let mut eager_activities = Vec::new();
                             let mut adopted_heartbeats = Vec::new();
                             for activity in response.activity_tasks {
@@ -617,11 +625,18 @@ impl Workflows {
                                     tracing::warn!(?error, "Could not forward precommit activity heartbeat after handoff");
                                 }
                             }
+                            // An activity the server did not adopt (ex: it ignored the handoff)
+                            // has no server token to report a result with, and the server owns
+                            // it now. Dropping its route releases anyone waiting for the token.
                             self.precommit_activities.lock().retain(|_, route| {
                                 route.run_id != run_id || route.workflow_task_token != task_token
-                                    || !matches!(route.phase, PrecommitActivityPhase::IdleRetry)
+                                    || matches!(route.phase, PrecommitActivityPhase::Bound(_))
                             });
                             self.handle_eager_activities(reserved_act_permits, eager_activities);
+                            // Validated last so a bad new task cannot strand the handoff above.
+                            if let Some(wft) = response.workflow_task {
+                                *wft_from_complete = Some(validate_wft(wft)?);
+                            }
                         }
                         Err(e) => {
                             self.precommit_activities.lock().retain(|_, route| {
@@ -1375,11 +1390,13 @@ impl Workflows {
                         span: Span::current(),
                     });
                     if watcher.changed().await.is_err() {
+                        warn_route_dropped(task_token);
                         return None;
                     }
                 }
                 Decision::Wait(mut watcher) => {
                     if watcher.changed().await.is_err() {
+                        warn_route_dropped(task_token);
                         return None;
                     }
                 }
@@ -1418,6 +1435,11 @@ impl Workflows {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn precommit_activity_route_count(&self) -> usize {
+        self.precommit_activities.lock().len()
     }
 
     pub(super) fn record_precommit_activity_heartbeat(

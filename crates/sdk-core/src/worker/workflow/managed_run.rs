@@ -411,6 +411,17 @@ impl ManagedRun {
     ) -> Option<OutstandingTask> {
         debug!("Marking WFT completed");
         let retme = self.wft.take();
+        if let Some(task) = &retme {
+            // Whatever the server did not take over from this task (it did not adopt the
+            // activity, or the task failed) has no server token a result could be reported with.
+            // Dropping the route wakes anyone waiting for that token.
+            let run_id = self.run_id();
+            self.precommit_activities.lock().retain(|_, route| {
+                route.run_id != run_id
+                    || route.workflow_task_token != task.info.task_token
+                    || matches!(route.phase, super::PrecommitActivityPhase::Bound(_))
+            });
+        }
 
         if let Some(ot) = &retme
             && let Some(ct) = report_status.completion_time()

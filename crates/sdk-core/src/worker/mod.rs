@@ -1289,6 +1289,10 @@ impl Worker {
             .and_then(|w| w.available_wft_permits())
     }
     #[cfg(test)]
+    pub(crate) fn workflows(&self) -> Option<&Workflows> {
+        self.task_subsystems.workflows.as_ref()
+    }
+    #[cfg(test)]
     pub(crate) fn unused_wft_permits(&self) -> Option<usize> {
         self.task_subsystems
             .workflows
