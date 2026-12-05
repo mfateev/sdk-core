@@ -1600,12 +1600,23 @@ impl ManagedRun {
         };
         let run_id = route.run_id.clone();
         let workflow_task_token = route.workflow_task_token.clone();
+        // A local retry gets its own token. The worker drops the failed attempt's outstanding
+        // activity record (and its timeouts) by token once this failure has been routed, which can
+        // be after the next attempt was dispatched; a shared token would drop that one instead.
+        let retry_token =
+            continue_locally.then(|| super::new_precommit_activity_token(&route.run_id));
+        if let Some(token) = &retry_token {
+            route.task.task_token = token.clone().into_inner();
+            let route = routes
+                .remove(&completed.local_task_token)
+                .expect("route was found above");
+            routes.insert(token.clone(), route);
+        }
         drop(routes);
-        if continue_locally {
+        if let Some(local_token) = retry_token {
             let routes = self.precommit_activities.clone();
             let handle = self.activity_tasks_handle.clone().expect("checked above");
             let tx = self.local_tx.clone();
-            let local_token = completed.local_task_token.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(plan.delay).await;
                 let Some(permit) = handle.reserve_slot() else {

@@ -18,7 +18,7 @@ use temporalio_common::protos::{
         ActivityTaskCompletion,
         activity_result::ActivityExecutionResult,
         activity_result::activity_resolution,
-        activity_task::ActivityTask,
+        activity_task::{ActivityTask, activity_task},
         workflow_activation::{WorkflowActivation, workflow_activation_job},
         workflow_commands::{
             ActivityCancellationType, CompleteWorkflowExecution, ScheduleActivity, workflow_command,
@@ -26,8 +26,9 @@ use temporalio_common::protos::{
         workflow_completion::WorkflowActivationCompletion,
     },
     temporal::api::{
-        common::v1::WorkflowExecution,
+        common::v1::{RetryPolicy, WorkflowExecution},
         enums::v1::WorkflowHistoryFormat,
+        failure::v1::Failure,
         history::v1::{History, history_event},
         workflowservice::v1::{
             PollActivityTaskQueueResponse, RespondActivityTaskCompletedResponse,
@@ -331,4 +332,83 @@ async fn precommit_tokens_are_unique_across_workflow_tasks() {
         b"A".to_vec()
     );
     assert_eq!(*resolved.lock(), vec![(2, b"B".to_vec())]);
+}
+
+/// The worker forgets a failed attempt by its token after routing the failure, while the workflow
+/// may already have dispatched the next local attempt, so every attempt needs its own token.
+#[tokio::test]
+async fn local_retry_attempt_gets_its_own_token() {
+    let mut t = TestHistoryBuilder::default();
+    t.add_wfe_started_with_wft_timeout(Duration::from_secs(5));
+    t.add_full_wf_task();
+    t.add_workflow_execution_completed();
+
+    let mock = mock_worker_client_with_capabilities(ordered_capabilities());
+    let mut polls = MockPollCfg::from_resp_batches("wfid", t, [ResponseType::ToTaskNum(1)], mock);
+    polls.completion_mock_fn = Some(Box::new(
+        |_: &WorkflowTaskCompletion| Ok(Default::default()),
+    ));
+    polls.activity_responses = Some(vec![]);
+    polls.make_poll_stream_interminable = true;
+    let mut mocks = build_mock_pollers(polls);
+    mocks.worker_cfg(|cfg| cfg.max_cached_workflows = 2);
+    let core = mock_worker(mocks);
+
+    let resolved = Arc::new(Mutex::new(vec![]));
+    let resolved_c = resolved.clone();
+    with_workflow(
+        &core,
+        move |activation| {
+            if has_job(activation, is_start) {
+                let mut schedule = local_schedule(1, "A");
+                if let workflow_command::Variant::ScheduleActivity(attrs) = &mut schedule {
+                    attrs.retry_policy = Some(RetryPolicy {
+                        initial_interval: Some(prost_dur!(from_millis(1))),
+                        backoff_coefficient: 1.0,
+                        maximum_attempts: 3,
+                        ..Default::default()
+                    });
+                }
+                vec![schedule]
+            } else if let Some(resolution) = resolved_result(activation) {
+                resolved_c.lock().push(resolution);
+                vec![complete_workflow()]
+            } else {
+                vec![]
+            }
+        },
+        async {
+            let first = poll_activity(&core).await;
+            complete_activity(
+                &core,
+                first.task_token.clone(),
+                ActivityExecutionResult::fail(Failure::application_failure("boom".into(), false)),
+            )
+            .await;
+            let second = poll_activity(&core).await;
+            let Some(activity_task::Variant::Start(start)) = second.variant.as_ref() else {
+                panic!("expected a start task, got {second:?}");
+            };
+            assert_eq!(start.attempt, 2);
+            assert_ne!(
+                first.task_token, second.task_token,
+                "retry attempt reuses the failed attempt's token"
+            );
+            complete_activity(
+                &core,
+                second.task_token,
+                ActivityExecutionResult::ok("A".into()),
+            )
+            .await;
+            tokio::time::timeout(STEP_TIMEOUT, async {
+                while resolved.lock().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the retried result never resolved in the workflow");
+        },
+    )
+    .await;
+    assert_eq!(*resolved.lock(), vec![(1, b"A".to_vec())]);
 }
