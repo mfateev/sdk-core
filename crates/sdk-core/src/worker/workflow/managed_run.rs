@@ -822,14 +822,9 @@ impl ManagedRun {
                     && route.workflow_task_token == anchor.workflow_task_token
             })
             .map(|route| {
-                let running_locally = matches!(
-                    route.phase,
-                    super::PrecommitActivityPhase::Running
-                        | super::PrecommitActivityPhase::Flushing
-                );
-                if running_locally {
-                    route.phase = super::PrecommitActivityPhase::Flushing;
-                }
+                local_execution::handoff_route_phase(&mut route.phase);
+                let running_locally =
+                    matches!(route.phase, super::PrecommitActivityPhase::Flushing);
                 PendingActivityHandoff {
                     scheduled_command_position: route.scheduled_command_position,
                     attempt: route.attempt,
@@ -1676,34 +1671,41 @@ impl ManagedRun {
         Ok(true)
     }
 
+    /// Records a locally started activity's result in the task that started it. Returns false,
+    /// without consuming the result, when that is no longer possible: the task already handed the
+    /// activity off to the server (the caller then reports the result there) or ended.
     pub(super) fn precommit_activity_completed(
         &mut self,
         completed: super::PrecommitActivityCompletedMsg,
-    ) -> RunUpdateAct {
+    ) -> (bool, RunUpdateAct) {
+        let task_started = match (self.wft.as_ref(), self.progress_anchor.as_ref()) {
+            (Some(task), _) => (task.info.task_token == completed.workflow_task_token).then(|| {
+                task.info
+                    .started_time
+                    .expect("local activity requires task time")
+            }),
+            (None, Some(anchor)) => (self.progress.is_some()
+                && anchor.workflow_task_token == completed.workflow_task_token)
+                .then_some(anchor.event_time),
+            (None, None) => None,
+        };
+        let queued = matches!(
+            self.precommit_activities
+                .lock()
+                .get(&completed.local_task_token)
+                .map(|route| &route.phase),
+            Some(super::PrecommitActivityPhase::CompletedQueued)
+        );
+        let Some(task_started) = task_started.filter(|_| queued) else {
+            return (false, None);
+        };
         if let aer::Status::Failed(failure) = &completed.status {
             match self.retry_precommit_activity(&completed, failure) {
-                Ok(true) => return None,
+                Ok(true) => return (true, None),
                 Ok(false) => {}
-                Err(error) => return self.update_to_acts(Err(error.into())),
+                Err(error) => return (true, self.update_to_acts(Err(error.into()))),
             }
         }
-        let task_started = if let Some(task) = self.wft.as_ref() {
-            if task.info.task_token != completed.workflow_task_token {
-                return None;
-            }
-            task.info
-                .started_time
-                .expect("local activity requires task time")
-        } else if let (true, Some(anchor)) =
-            (self.progress.is_some(), self.progress_anchor.as_ref())
-        {
-            if anchor.workflow_task_token != completed.workflow_task_token {
-                return None;
-            }
-            anchor.event_time
-        } else {
-            return None;
-        };
         let result = (|| -> Result<Option<ActivationOrAuto>> {
             let started_position = self.ordered_journal.len() as i64 + 1;
             let started_id = self.wfm.machines.last_processed_event + 1;
@@ -1834,14 +1836,15 @@ impl ManagedRun {
             Ok(None)
         })();
         let action = self.update_to_acts(result.map(Into::into).map_err(Into::into));
-        if self.local_flush_pending && action.is_none() && self.activation.is_none() {
+        let action = if self.local_flush_pending && action.is_none() && self.activation.is_none() {
             self.update_to_acts(Ok(Some(ActivationOrAuto::Autocomplete {
                 run_id: self.run_id().to_owned(),
             })
             .into()))
         } else {
             action
-        }
+        };
+        (true, action)
     }
 
     /// Admit a completed, server-known activity into a cached EVENT_DRIVEN run.
@@ -2627,6 +2630,17 @@ impl ManagedRun {
                     task.info.workflow_history_format,
                     effective_behavior,
                 );
+            }
+            if let Some(task) = self.wft.as_ref() {
+                // The journal is final from here on. Results of activities still running, or
+                // already routed here but not yet recorded, go to the server after handoff.
+                let mut routes = self.precommit_activities.lock();
+                for route in routes
+                    .values_mut()
+                    .filter(|route| route.workflow_task_token == task.info.task_token)
+                {
+                    local_execution::handoff_route_phase(&mut route.phase);
+                }
             }
             ActivationCompleteOutcome::ReportWFTSuccess(ServerCommandsWithWorkflowInfo {
                 task_token: data.task_token,

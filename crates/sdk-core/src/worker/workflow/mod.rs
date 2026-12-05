@@ -1378,11 +1378,35 @@ impl Workflows {
             };
             match decision {
                 Decision::Local(completed) => {
-                    let _ = self.local_tx.send(LocalInput {
-                        input: LocalInputs::PrecommitActivityCompleted(*completed),
-                        span: Span::current(),
-                    });
-                    return Some(PrecommitActivityCompletionTarget::Local);
+                    let (accepted_tx, accepted_rx) = oneshot::channel();
+                    let sent = self
+                        .local_tx
+                        .send(LocalInput {
+                            input: LocalInputs::PrecommitActivityCompleted(
+                                PrecommitActivityCompletedInput {
+                                    completed: *completed,
+                                    accepted_tx,
+                                },
+                            ),
+                            span: Span::current(),
+                        })
+                        .is_ok();
+                    if sent && accepted_rx.await.unwrap_or(false) {
+                        return Some(PrecommitActivityCompletionTarget::Local);
+                    }
+                    // The workflow did not record the result. If its task handed the activity off
+                    // meanwhile, the next pass waits for the server token. Otherwise the task (or
+                    // run) that started the activity is gone without the server ever learning of
+                    // it, so there is nowhere to report the result.
+                    let mut routes = self.precommit_activities.lock();
+                    if routes.get(task_token).is_some_and(|route| {
+                        matches!(route.phase, PrecommitActivityPhase::CompletedQueued)
+                    }) {
+                        routes.remove(task_token);
+                        warn!(%task_token, "Discarding precommit activity result: the workflow \
+                              task that started the activity ended before recording it");
+                        return None;
+                    }
                 }
                 Decision::Flush(flush, mut watcher) => {
                     let _ = self.local_tx.send(LocalInput {
@@ -1925,6 +1949,12 @@ struct PrecommitActivityCompletedMsg {
     started_offset: Duration,
     completed_offset: Duration,
     status: aer::Status,
+}
+#[derive(Debug)]
+struct PrecommitActivityCompletedInput {
+    completed: PrecommitActivityCompletedMsg,
+    /// Whether the run recorded the result in the task that started the activity.
+    accepted_tx: oneshot::Sender<bool>,
 }
 #[derive(Debug)]
 struct TryProgressActivityMsg {

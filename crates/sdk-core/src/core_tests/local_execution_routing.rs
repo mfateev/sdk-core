@@ -468,3 +468,151 @@ async fn result_of_activity_the_server_did_not_adopt_does_not_hang() {
         0
     );
 }
+
+/// B's result is routed to the workflow just as lang's completion of the task's last activation
+/// makes the task's output final. The workflow can no longer record it, so the task must hand B
+/// off as running locally and B's result must reach the server under B's server token.
+#[tokio::test]
+async fn result_queued_while_task_completes_is_reported_to_server() {
+    let mut t = TestHistoryBuilder::default();
+    t.add_wfe_started_with_wft_timeout(Duration::from_secs(5));
+    t.add_full_wf_task();
+    t.add_workflow_execution_completed();
+
+    let mut mock = mock_worker_client_with_capabilities(ordered_capabilities());
+    let reported = Arc::new(Mutex::new(vec![]));
+    let reported_c = reported.clone();
+    mock.expect_complete_activity_task()
+        .returning(move |task, result| {
+            reported_c.lock().push((task.task_token, result));
+            Ok(RespondActivityTaskCompletedResponse::default())
+        });
+    let mut polls = MockPollCfg::from_resp_batches("wfid", t, [ResponseType::ToTaskNum(1)], mock);
+    polls.completion_mock_fn = Some(Box::new(|completion: &WorkflowTaskCompletion| {
+        // The journal holds A's schedule (1), B's schedule (2), and A's start and completion.
+        let b_running = completion
+            .pending_activities
+            .iter()
+            .any(|pending| pending.scheduled_command_position == 2 && pending.running_locally);
+        Ok(if b_running {
+            adopt(&["B"])
+        } else {
+            Default::default()
+        })
+    }));
+    polls.activity_responses = Some(vec![]);
+    polls.make_poll_stream_interminable = true;
+    let mut mocks = build_mock_pollers(polls);
+    mocks.worker_cfg(|cfg| cfg.max_cached_workflows = 2);
+    let core = mock_worker(mocks);
+
+    let start = core.poll_workflow_activation().await.unwrap();
+    let run_id = start.run_id.clone();
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+        run_id.clone(),
+        vec![local_schedule(1, "A"), local_schedule(2, "B")],
+    ))
+    .await
+    .unwrap();
+    let mut tasks = vec![poll_activity(&core).await, poll_activity(&core).await];
+    tasks.sort_by_key(|task| match task.variant.as_ref() {
+        Some(activity_task::Variant::Start(start)) => start.activity_id.clone(),
+        _ => String::new(),
+    });
+    let b = tasks.pop().unwrap();
+    let a = tasks.pop().unwrap();
+    complete_activity(&core, a.task_token, ActivityExecutionResult::ok("A".into())).await;
+    let resolved = tokio::time::timeout(STEP_TIMEOUT, core.poll_workflow_activation())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved_result(&resolved), Some((1, b"A".to_vec())));
+
+    // Completing this activation with nothing new to start completes the task. Send that
+    // completion to the workflow first, then route B's result behind it.
+    let completion =
+        core.complete_workflow_activation(WorkflowActivationCompletion::empty(run_id.clone()));
+    tokio::pin!(completion);
+    assert!(futures_util::poll!(&mut completion).is_pending());
+    let (completed, ()) = tokio::time::timeout(
+        STEP_TIMEOUT,
+        futures_util::future::join(
+            completion,
+            complete_activity(&core, b.task_token, ActivityExecutionResult::ok("B".into())),
+        ),
+    )
+    .await
+    .expect("task completion or B's result did not finish");
+    completed.unwrap();
+
+    let reported = reported.lock();
+    assert_eq!(
+        reported.len(),
+        1,
+        "B's result was not reported to the server"
+    );
+    assert_eq!(reported[0].0, server_token("B"));
+    assert_eq!(
+        reported[0].1.as_ref().unwrap().payloads[0].data,
+        b"B".to_vec()
+    );
+    assert_eq!(
+        core.workflows().unwrap().precommit_activity_route_count(),
+        0
+    );
+}
+
+/// An evicted run takes the activities it started locally (and never handed off) with it.
+#[tokio::test]
+async fn evicting_run_drops_its_unbound_routes() {
+    let mut t = TestHistoryBuilder::default();
+    t.add_wfe_started_with_wft_timeout(Duration::from_secs(5));
+    t.add_full_wf_task();
+    t.add_workflow_execution_completed();
+
+    let mut mock = mock_worker_client_with_capabilities(ordered_capabilities());
+    mock.expect_complete_activity_task().never();
+    let mut polls = MockPollCfg::from_resp_batches("wfid", t, [ResponseType::ToTaskNum(1)], mock);
+    polls.activity_responses = Some(vec![]);
+    polls.make_poll_stream_interminable = true;
+    polls.enforce_correct_number_of_polls = false;
+    let mut mocks = build_mock_pollers(polls);
+    mocks.worker_cfg(|cfg| cfg.max_cached_workflows = 2);
+    let core = mock_worker(mocks);
+
+    let start = core.poll_workflow_activation().await.unwrap();
+    let run_id = start.run_id.clone();
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
+        run_id.clone(),
+        local_schedule(1, "A"),
+    ))
+    .await
+    .unwrap();
+    let a = poll_activity(&core).await;
+    core.request_workflow_eviction(&run_id);
+    let evict = tokio::time::timeout(STEP_TIMEOUT, core.poll_workflow_activation())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(has_job(&evict, |job| matches!(
+        job,
+        workflow_activation_job::Variant::RemoveFromCache(_)
+    )));
+    core.complete_workflow_activation(WorkflowActivationCompletion::empty(run_id))
+        .await
+        .unwrap();
+    // The run is removed once the workflow processes the eviction's completion.
+    let routes = || core.workflows().unwrap().precommit_activity_route_count();
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while routes() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(routes(), 0, "the evicted run's route was leaked");
+    complete_activity(&core, a.task_token, ActivityExecutionResult::ok("A".into())).await;
+    assert_eq!(
+        core.workflows().unwrap().precommit_activity_route_count(),
+        0
+    );
+}

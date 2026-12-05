@@ -116,6 +116,11 @@ impl RunCache {
     pub(super) fn remove(&mut self, k: &str) -> Option<ManagedRun> {
         let r = self.runs.pop(k);
         self.metrics.cache_size(self.len() as u64);
+        // Activities this run started locally that were never handed off die with it. Routes
+        // bound to a server token stay, so their results still reach the server.
+        self.precommit_activities.lock().retain(|_, route| {
+            route.run_id != k || matches!(route.phase, super::PrecommitActivityPhase::Bound(_))
+        });
         if let Some(rh) = &r {
             // A workflow completing normally doesn't count as a forced eviction.
             if !matches!(

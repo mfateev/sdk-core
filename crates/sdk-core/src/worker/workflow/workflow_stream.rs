@@ -157,10 +157,15 @@ impl WFStream {
                                 .runs
                                 .get_mut(&fired.run_id)
                                 .and_then(|run| run.local_timer_fired(fired)),
-                            LocalInputs::PrecommitActivityCompleted(completed) => state
-                                .runs
-                                .get_mut(&completed.run_id)
-                                .and_then(|run| run.precommit_activity_completed(completed)),
+                            LocalInputs::PrecommitActivityCompleted(input) => {
+                                let (accepted, activation) = state
+                                    .runs
+                                    .get_mut(&input.completed.run_id)
+                                    .map(|run| run.precommit_activity_completed(input.completed))
+                                    .unwrap_or((false, None));
+                                let _ = input.accepted_tx.send(accepted);
+                                activation
+                            }
                             LocalInputs::TryProgressActivity(msg) => {
                                 let (accepted, activation) = state
                                     .runs
@@ -755,7 +760,7 @@ pub(super) enum LocalInputs {
     },
     LocalResolution(LocalResolutionMsg),
     LocalTimerFired(LocalTimerFiredMsg),
-    PrecommitActivityCompleted(PrecommitActivityCompletedMsg),
+    PrecommitActivityCompleted(PrecommitActivityCompletedInput),
     TryProgressActivity(TryProgressActivityMsg),
     LocalTimerFlush(LocalTimerFlushMsg),
     PostActivation(Box<PostActivationMsg>),
@@ -774,7 +779,7 @@ impl LocalInputs {
             LocalInputs::FetchedPageCompletion { paginator, .. } => &paginator.run_id,
             LocalInputs::LocalResolution(lr) => &lr.run_id,
             LocalInputs::LocalTimerFired(fired) => &fired.run_id,
-            LocalInputs::PrecommitActivityCompleted(completed) => &completed.run_id,
+            LocalInputs::PrecommitActivityCompleted(input) => &input.completed.run_id,
             LocalInputs::TryProgressActivity(msg) => &msg.completed.run_id,
             LocalInputs::LocalTimerFlush(flush) => &flush.run_id,
             LocalInputs::PostActivation(pa) => &pa.run_id,

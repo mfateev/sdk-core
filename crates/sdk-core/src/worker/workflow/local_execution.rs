@@ -99,6 +99,22 @@ pub(super) fn flush_route_phase(phase: &mut PrecommitActivityPhase) -> bool {
     }
 }
 
+/// Applied to a task's routes once its output is final and about to be sent to the server. An
+/// activity still running, or whose result has not yet been recorded in the task, is handed off
+/// as running locally, and its result is reported to the server once the route is bound. A local
+/// retry that has not started yet is left to the server.
+pub(super) fn handoff_route_phase(phase: &mut PrecommitActivityPhase) {
+    match phase {
+        PrecommitActivityPhase::Running | PrecommitActivityPhase::CompletedQueued => {
+            *phase = PrecommitActivityPhase::Flushing;
+        }
+        PrecommitActivityPhase::RetryDelay => {
+            *phase = PrecommitActivityPhase::IdleRetry;
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn heartbeat_server_token(phase: &PrecommitActivityPhase) -> Option<TaskToken> {
     match phase {
         PrecommitActivityPhase::Bound(token) => Some(token.clone()),
