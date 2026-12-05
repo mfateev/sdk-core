@@ -13,7 +13,7 @@ use prost_types::Duration as PbDuration;
 use std::{
     collections::HashMap,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use temporalio_client::{
     Connection, NamespacedClient, PayloadErrorLimits, RetryOptions, SharedReplaceableClient,
@@ -90,8 +90,8 @@ pub(crate) static REQUEST_TOO_LARGE_KEY: &str = "request-too-large";
 enum WftCompletionPages {
     /// Send as a single request: it fits within a page, or it cannot be split.
     Single(RespondWorkflowTaskCompletedRequest),
-    /// The server buffers only the commands of intermediate pages, so all messages and metadata
-    /// ride on the final page.
+    /// The server buffers only the commands (or ordered `commands_and_events` items) of
+    /// intermediate pages, so pending activities, messages and metadata ride on the final page.
     Paginated {
         intermediate_pages: Vec<RespondWorkflowTaskCompletedRequest>,
         final_page: RespondWorkflowTaskCompletedRequest,
@@ -99,10 +99,17 @@ enum WftCompletionPages {
 }
 
 /// Split a completion that may exceed `max_page_bytes` into pages that each stay under it, by
-/// distributing its commands across intermediate pages in order.
+/// distributing its commands — or, for an ordered completion, its `commands_and_events` items —
+/// across intermediate pages in order.
 ///
-/// Falls back to [WftCompletionPages::Single] when the request already fits, has no commands to
-/// distribute, or has a single command that alone exceeds a page (which the server then rejects).
+/// Intermediate pages carry only the split items plus the routing fields (task token, identity,
+/// namespace, resource ID) and the history format. Everything else, including the remaining items,
+/// `pending_activities` and `elapsed_since_task_delivery_at_send`, stays on the final page. The
+/// server joins the pages before processing, so `scheduled_command_position` in
+/// `pending_activities` keeps referring to the full stream and is not renumbered.
+///
+/// Falls back to [WftCompletionPages::Single] when the request already fits, has no items to
+/// distribute, or has a single item that alone exceeds a page (which the server then rejects).
 fn paginate_wft_completion(
     mut request: RespondWorkflowTaskCompletedRequest,
     max_page_bytes: usize,
@@ -111,50 +118,54 @@ fn paginate_wft_completion(
         return WftCompletionPages::Single(request);
     }
 
+    let ordered = !request.commands_and_events.is_empty();
     let intermediate_template = RespondWorkflowTaskCompletedRequest {
         task_token: request.task_token.clone(),
         identity: request.identity.clone(),
         namespace: request.namespace.clone(),
         resource_id: request.resource_id.clone(),
+        workflow_history_format: if ordered {
+            request.workflow_history_format
+        } else {
+            Default::default()
+        },
         intermediate_page: true,
         ..Default::default()
     };
 
-    // Pages are packed purely by command body size; MAX_WFT_COMPLETION_PAGE_SIZE reserves headroom
-    // for the per-request and per-command overhead this ignores. Only commands can be split across
-    // pages, so pagination cannot help when there are none, or when a single command alone exceeds
-    // a page.
-    if request.commands.is_empty()
-        || request
-            .commands
-            .iter()
-            .any(|c| c.encoded_len() > max_page_bytes)
-    {
-        return WftCompletionPages::Single(request);
-    }
-
-    let commands = std::mem::take(&mut request.commands);
-    let mut intermediate = Vec::new();
-    let mut current = Vec::new();
-    let mut current_len = 0;
-    for command in commands {
-        let command_len = command.encoded_len();
-        if !current.is_empty() && current_len + command_len > max_page_bytes {
-            let mut page = intermediate_template.clone();
-            page.commands = std::mem::take(&mut current);
-            page.page_number = intermediate.len() as i32;
-            intermediate.push(page);
-            current_len = 0;
-        }
-        current_len += command_len;
-        current.push(command);
-    }
-    if !current.is_empty() {
-        let mut page = intermediate_template.clone();
-        page.commands = current;
-        page.page_number = intermediate.len() as i32;
-        intermediate.push(page);
-    }
+    // Pages are packed purely by item body size; MAX_WFT_COMPLETION_PAGE_SIZE reserves headroom
+    // for the per-request and per-item overhead this ignores. Only items can be split across
+    // pages, so pagination cannot help when there are none, or when a single item alone exceeds a
+    // page.
+    let intermediate = if ordered {
+        let Some(pages) = split_into_pages(&mut request.commands_and_events, max_page_bytes) else {
+            return WftCompletionPages::Single(request);
+        };
+        pages
+            .into_iter()
+            .enumerate()
+            .map(|(page_number, items)| RespondWorkflowTaskCompletedRequest {
+                commands_and_events: items,
+                page_number: page_number as i32,
+                ..intermediate_template.clone()
+            })
+            .collect::<Vec<_>>()
+    } else {
+        let Some(pages) = split_into_pages(&mut request.commands, max_page_bytes) else {
+            return WftCompletionPages::Single(request);
+        };
+        pages
+            .into_iter()
+            .enumerate()
+            .map(
+                |(page_number, commands)| RespondWorkflowTaskCompletedRequest {
+                    commands,
+                    page_number: page_number as i32,
+                    ..intermediate_template.clone()
+                },
+            )
+            .collect::<Vec<_>>()
+    };
 
     request.page_number = intermediate.len() as i32;
     request.intermediate_page = false;
@@ -162,6 +173,52 @@ fn paginate_wft_completion(
         intermediate_pages: intermediate,
         final_page: request,
     }
+}
+
+/// Take `items` and group them in order into pages whose summed encoded size stays within
+/// `max_page_bytes`, leaving `items` empty. Returns `None` (leaving `items` untouched) when there
+/// is nothing to split or a single item alone exceeds a page.
+fn split_into_pages<T: Message>(items: &mut Vec<T>, max_page_bytes: usize) -> Option<Vec<Vec<T>>> {
+    if items.is_empty() || items.iter().any(|item| item.encoded_len() > max_page_bytes) {
+        return None;
+    }
+    let mut pages = Vec::new();
+    let mut current = Vec::new();
+    let mut current_len = 0;
+    for item in std::mem::take(items) {
+        let item_len = item.encoded_len();
+        if !current.is_empty() && current_len + item_len > max_page_bytes {
+            pages.push(std::mem::take(&mut current));
+            current_len = 0;
+        }
+        current_len += item_len;
+        current.push(item);
+    }
+    if !current.is_empty() {
+        pages.push(current);
+    }
+    Some(pages)
+}
+
+/// Clone the final page for sending, advancing `elapsed_since_task_delivery_at_send` by the time
+/// since the completion was built (`built_at`).
+///
+/// The field means elapsed time at send, and the final page goes out only after every intermediate
+/// page (and, after a buffer loss, possibly several backoff delays later), so the value measured
+/// when the completion was built would understate it. Only ever increasing it keeps every item and
+/// pending-activity offset, which were bounded by the original value, within it.
+fn final_page_at_send(
+    final_page: &RespondWorkflowTaskCompletedRequest,
+    built_at: Instant,
+) -> RespondWorkflowTaskCompletedRequest {
+    let mut page = final_page.clone();
+    if let Some(elapsed) = page.elapsed_since_task_delivery_at_send.as_mut()
+        && let Ok(original) = Duration::try_from(*elapsed)
+        && let Ok(at_send) = PbDuration::try_from(original + built_at.elapsed())
+    {
+        *elapsed = at_send;
+    }
+    page
 }
 
 /// Returns true if `status` carries a `WorkflowTaskCompletionBufferLostFailure` detail, the
@@ -639,8 +696,10 @@ impl WorkerClient for WorkerClientBag {
                 "commands must be empty when commands_and_events is set",
             ));
         }
-        let pagination_enabled =
-            request.pagination_enabled && request.commands_and_events.is_empty();
+        // Measured from here so a final page sent later (after the intermediate pages, or on a
+        // resend) can report how much longer than the originally measured elapsed time it went out.
+        let built_at = Instant::now();
+        let pagination_enabled = request.pagination_enabled;
         let wft_completion_size_limit = request.wft_completion_size_limit;
         #[allow(deprecated)] // want to list all fields explicitly
         let request = RespondWorkflowTaskCompletedRequest {
@@ -712,14 +771,19 @@ impl WorkerClient for WorkerClientBag {
         };
 
         // The server rejects the completion with REQUEST_TOO_LARGE and terminates the workflow once
-        // the buffered command bytes exceed the namespace limit, so fail here instead of sending
-        // doomed pages. Only buffered command bytes count toward that limit, not messages or
-        // metadata, which aren't buffered.
+        // the buffered bytes exceed the namespace limit, so fail here instead of sending doomed
+        // pages. Only buffered command (or ordered item) bytes count toward that limit, not
+        // pending activities, messages or metadata, which aren't buffered.
         if let Some(limit) = wft_completion_size_limit {
             let buffered_command_bytes: usize = intermediate_pages
                 .iter()
-                .flat_map(|page| page.commands.iter())
-                .map(|command| command.encoded_len())
+                .map(|page| {
+                    page.commands
+                        .iter()
+                        .map(Message::encoded_len)
+                        .chain(page.commands_and_events.iter().map(Message::encoded_len))
+                        .sum::<usize>()
+                })
                 .sum();
             if buffered_command_bytes > limit {
                 let mut status = tonic::Status::resource_exhausted(
@@ -763,7 +827,7 @@ impl WorkerClient for WorkerClientBag {
                 self.client
                     .clone()
                     .respond_workflow_task_completed(wft_completion_page_request(
-                        final_page.clone(),
+                        final_page_at_send(&final_page, built_at),
                     ))
                     .await
             };
@@ -1585,7 +1649,9 @@ mod tests {
         use temporalio_common::protos::temporal::api::{
             command::v1::{CompleteWorkflowExecutionCommandAttributes, command},
             common::v1::{Payload, Payloads},
+            enums::v1::WorkflowHistoryFormat,
             errordetails::v1::WorkflowExecutionAlreadyStartedFailure,
+            history::v1::HistoryEvent,
         };
 
         fn command_with_payload(data_size: usize) -> Command {
@@ -2252,6 +2318,379 @@ mod tests {
                 .expect("a completion without buffer loss succeeds despite shutdown");
             // The paginated path ran to its final page rather than being cut short.
             assert_eq!(*final_pages.lock().unwrap(), 1);
+        }
+
+        fn ordered_item(data_size: usize, offset_ms: u64) -> WorkflowTaskCommandOrEvent {
+            WorkflowTaskCommandOrEvent {
+                value: Some(workflow_task_command_or_event::Value::Command(
+                    command_with_payload(data_size),
+                )),
+                elapsed_since_task_delivery: Some(
+                    Duration::from_millis(offset_ms).try_into().unwrap(),
+                ),
+                sdk_metadata: None,
+            }
+        }
+
+        fn ordered_event(event_id: i64, offset_ms: u64) -> WorkflowTaskCommandOrEvent {
+            WorkflowTaskCommandOrEvent {
+                value: Some(workflow_task_command_or_event::Value::Event(HistoryEvent {
+                    event_id,
+                    ..Default::default()
+                })),
+                elapsed_since_task_delivery: Some(
+                    Duration::from_millis(offset_ms).try_into().unwrap(),
+                ),
+                sdk_metadata: None,
+            }
+        }
+
+        /// Ordered items whose offsets (in milliseconds) identify their position in the stream.
+        fn ordered_items(count: u64, data_size: usize) -> Vec<WorkflowTaskCommandOrEvent> {
+            (0..count)
+                .map(|i| {
+                    if i % 3 == 2 {
+                        ordered_event(i as i64 + 1, i)
+                    } else {
+                        ordered_item(data_size, i)
+                    }
+                })
+                .collect()
+        }
+
+        fn pending(position: i64) -> PendingActivityHandoff {
+            PendingActivityHandoff {
+                scheduled_command_position: position,
+                attempt: 1,
+                ..Default::default()
+            }
+        }
+
+        fn ordered_format() -> i32 {
+            WorkflowHistoryFormat::CommandsAndEvents as i32
+        }
+
+        #[test]
+        fn large_ordered_completion_splits_items_across_pages_in_order() {
+            let max = 1024;
+            let items = ordered_items(9, 400);
+            let pending_activities = vec![pending(1), pending(4), pending(8)];
+            let elapsed: PbDuration = Duration::from_millis(50).try_into().unwrap();
+            let request = RespondWorkflowTaskCompletedRequest {
+                commands_and_events: items.clone(),
+                pending_activities: pending_activities.clone(),
+                elapsed_since_task_delivery_at_send: Some(elapsed),
+                workflow_history_format: ordered_format(),
+                messages: vec![ProtocolMessage {
+                    id: "msg".to_string(),
+                    ..Default::default()
+                }],
+                sdk_metadata: Some(WorkflowTaskCompletedMetadata {
+                    core_used_flags: vec![1],
+                    ..Default::default()
+                }),
+                return_new_workflow_task: true,
+                ..request_with(vec![])
+            };
+            assert!(request.encoded_len() > max);
+
+            let WftCompletionPages::Paginated {
+                intermediate_pages: intermediate,
+                final_page,
+            } = paginate_wft_completion(request, max)
+            else {
+                panic!("expected multiple pages");
+            };
+            assert!(intermediate.len() >= 2, "got {} pages", intermediate.len());
+
+            let mut joined = Vec::new();
+            for (idx, page) in intermediate.iter().enumerate() {
+                assert!(page.intermediate_page);
+                assert_eq!(page.page_number as usize, idx);
+                assert_eq!(page.task_token, b"task-token");
+                assert_eq!(page.identity, "identity");
+                assert_eq!(page.namespace, "namespace");
+                assert_eq!(page.resource_id, "workflow:wf-id");
+                assert_eq!(page.workflow_history_format, ordered_format());
+                assert!(!page.commands_and_events.is_empty());
+                assert!(page.commands.is_empty());
+                assert!(page.pending_activities.is_empty());
+                assert!(page.messages.is_empty());
+                assert!(page.elapsed_since_task_delivery_at_send.is_none());
+                assert!(page.sdk_metadata.is_none());
+                assert!(!page.return_new_workflow_task);
+                assert!(
+                    page.encoded_len() <= max,
+                    "intermediate page {idx} over limit"
+                );
+                joined.extend(page.commands_and_events.iter().cloned());
+            }
+            // The final page carries every non-item field, with positions left relative to the
+            // full stream.
+            assert!(!final_page.intermediate_page);
+            assert_eq!(final_page.page_number as usize, intermediate.len());
+            assert_eq!(final_page.pending_activities, pending_activities);
+            assert_eq!(
+                final_page.elapsed_since_task_delivery_at_send,
+                Some(elapsed)
+            );
+            assert_eq!(final_page.workflow_history_format, ordered_format());
+            assert_eq!(final_page.messages.len(), 1);
+            assert!(final_page.sdk_metadata.is_some());
+            assert!(final_page.return_new_workflow_task);
+            assert!(final_page.commands.is_empty());
+            joined.extend(final_page.commands_and_events.iter().cloned());
+            // Joining the pages reproduces the original stream exactly, in order.
+            assert_eq!(joined, items);
+        }
+
+        #[test]
+        fn ordered_completion_within_limit_is_a_single_page() {
+            let request = RespondWorkflowTaskCompletedRequest {
+                commands_and_events: ordered_items(3, 16),
+                pending_activities: vec![pending(1)],
+                workflow_history_format: ordered_format(),
+                ..request_with(vec![])
+            };
+            let WftCompletionPages::Single(page) = paginate_wft_completion(request, 4096) else {
+                panic!("expected a single page");
+            };
+            assert!(!page.intermediate_page);
+            assert_eq!(page.page_number, 0);
+            assert_eq!(page.commands_and_events.len(), 3);
+            assert_eq!(page.pending_activities.len(), 1);
+        }
+
+        #[test]
+        fn single_ordered_item_larger_than_a_page_is_not_split() {
+            let max = 1024;
+            let mut items = ordered_items(4, 100);
+            items.push(ordered_item(4096, 10));
+            let request = RespondWorkflowTaskCompletedRequest {
+                commands_and_events: items.clone(),
+                pending_activities: vec![pending(1)],
+                workflow_history_format: ordered_format(),
+                ..request_with(vec![])
+            };
+            // One item cannot be split, so the whole completion is left as one (oversized) request.
+            let WftCompletionPages::Single(page) = paginate_wft_completion(request, max) else {
+                panic!("expected a single page");
+            };
+            assert!(!page.intermediate_page);
+            assert_eq!(page.page_number, 0);
+            assert_eq!(page.commands_and_events, items);
+            assert_eq!(page.pending_activities, vec![pending(1)]);
+        }
+
+        #[test]
+        fn final_page_at_send_only_advances_elapsed() {
+            let original: PbDuration = Duration::from_secs(1).try_into().unwrap();
+            let page = RespondWorkflowTaskCompletedRequest {
+                elapsed_since_task_delivery_at_send: Some(original),
+                ..request_with(vec![])
+            };
+            let built_at = Instant::now()
+                .checked_sub(Duration::from_secs(2))
+                .expect("clock is past two seconds");
+            let sent = final_page_at_send(&page, built_at);
+            let at_send =
+                Duration::try_from(sent.elapsed_since_task_delivery_at_send.unwrap()).unwrap();
+            assert!(at_send >= Duration::from_secs(3), "got {at_send:?}");
+
+            // A legacy completion has no elapsed time and does not gain one.
+            let legacy = request_with(vec![command_with_payload(1)]);
+            let sent = final_page_at_send(&legacy, Instant::now());
+            assert!(sent.elapsed_since_task_delivery_at_send.is_none());
+        }
+
+        fn ordered_completion(
+            items: Vec<WorkflowTaskCommandOrEvent>,
+            pending_activities: Vec<PendingActivityHandoff>,
+            elapsed: Duration,
+            wft_completion_size_limit: Option<usize>,
+        ) -> WorkflowTaskCompletion {
+            WorkflowTaskCompletion {
+                task_token: b"shared-token".to_vec().into(),
+                commands: vec![],
+                commands_and_events: items,
+                pending_activities,
+                workflow_history_format: ordered_format(),
+                elapsed_since_task_delivery_at_send: Some(elapsed.try_into().unwrap()),
+                messages: vec![],
+                sticky_attributes: None,
+                query_responses: vec![],
+                return_new_workflow_task: true,
+                force_create_new_workflow_task: false,
+                sdk_metadata: Default::default(),
+                metering_metadata: Default::default(),
+                versioning_behavior: VersioningBehavior::Pinned,
+                pagination_enabled: true,
+                wft_completion_size_limit,
+                resource_id: "workflow:shared-wf".to_string(),
+            }
+        }
+
+        async fn capturing_client(
+            buffer_losses: usize,
+        ) -> (
+            WorkerClientBag,
+            Arc<Mutex<Vec<RespondWorkflowTaskCompletedRequest>>>,
+        ) {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let captured_cb = captured.clone();
+            let final_attempts = Arc::new(Mutex::new(0usize));
+            let service_override = CallbackBasedGrpcService {
+                callback: Arc::new(move |request| {
+                    let captured = captured_cb.clone();
+                    let final_attempts = final_attempts.clone();
+                    Box::pin(async move {
+                        let proto = match request.rpc.as_str() {
+                            "GetSystemInfo" => GetSystemInfoResponse {
+                                capabilities: Some(Capabilities::default()),
+                                ..Default::default()
+                            }
+                            .encode_to_vec(),
+                            "RespondWorkflowTaskCompleted" => {
+                                let page =
+                                    RespondWorkflowTaskCompletedRequest::decode(request.proto)
+                                        .expect("completion request is valid");
+                                let is_final = !page.intermediate_page;
+                                captured.lock().unwrap().push(page);
+                                if is_final {
+                                    let mut attempts = final_attempts.lock().unwrap();
+                                    *attempts += 1;
+                                    if *attempts <= buffer_losses {
+                                        return Err(status_with_detail(
+                                            &WorkflowTaskCompletionBufferLostFailure {},
+                                        ));
+                                    }
+                                }
+                                RespondWorkflowTaskCompletedResponse::default().encode_to_vec()
+                            }
+                            rpc => panic!("unexpected RPC: {rpc}"),
+                        };
+                        Ok(GrpcSuccessResponse {
+                            headers: Default::default(),
+                            proto,
+                        })
+                    })
+                }),
+            };
+            let connection = Connection::connect(
+                ConnectionOptions::new(url::Url::parse("http://localhost:7233").unwrap())
+                    .service_override(service_override)
+                    .dns_load_balancing(None)
+                    .build(),
+            )
+            .await
+            .unwrap();
+            let client = WorkerClientBag::new(
+                SharedReplaceableClient::new(connection),
+                "namespace".to_string(),
+                WorkerVersioningStrategy::LegacyBuildIdBased {
+                    build_id: "test-build".to_string(),
+                },
+                Uuid::new_v4(),
+            );
+            (client, captured)
+        }
+
+        /// Splits the captured requests into attempts, each ending with its final page.
+        fn attempts(
+            sent: &[RespondWorkflowTaskCompletedRequest],
+        ) -> Vec<Vec<RespondWorkflowTaskCompletedRequest>> {
+            let mut attempts = vec![];
+            let mut current = vec![];
+            for page in sent {
+                current.push(page.clone());
+                if !page.intermediate_page {
+                    attempts.push(std::mem::take(&mut current));
+                }
+            }
+            assert!(current.is_empty(), "every attempt ends with its final page");
+            attempts
+        }
+
+        #[tokio::test]
+        async fn ordered_completion_is_paginated_and_resent_after_buffer_loss() {
+            let (client, captured) = capturing_client(1).await;
+            // Roughly 4 MiB of ordered items forces splitting under the ~3.5 MiB page target.
+            let items = ordered_items(12, 512 * 1024);
+            let pending_activities = vec![pending(1), pending(5), pending(10)];
+            let elapsed = Duration::from_millis(200);
+            client
+                .complete_workflow_task(
+                    ordered_completion(items.clone(), pending_activities.clone(), elapsed, None),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("completion succeeds after the buffer is re-established");
+
+            let sent = captured.lock().unwrap();
+            let attempts = attempts(&sent);
+            assert_eq!(attempts.len(), 2, "one buffer loss means one resend");
+            let mut final_elapsed = vec![];
+            for attempt in &attempts {
+                assert!(attempt.len() >= 2, "expected multiple pages");
+                let (final_page, intermediate) = attempt.split_last().unwrap();
+                assert!(!final_page.intermediate_page);
+                assert_eq!(final_page.page_number as usize, intermediate.len());
+                assert_eq!(final_page.pending_activities, pending_activities);
+                assert_eq!(final_page.workflow_history_format, ordered_format());
+                assert!(final_page.return_new_workflow_task);
+                assert!(final_page.commands.is_empty());
+
+                let mut intermediate = intermediate.to_vec();
+                // Intermediate pages are sent concurrently, so restore page order before joining.
+                intermediate.sort_by_key(|page| page.page_number);
+                let mut joined = vec![];
+                for (idx, page) in intermediate.iter().enumerate() {
+                    assert!(page.intermediate_page);
+                    assert_eq!(page.page_number as usize, idx);
+                    assert_eq!(page.task_token, b"shared-token");
+                    assert_eq!(page.resource_id, "workflow:shared-wf");
+                    assert_eq!(page.workflow_history_format, ordered_format());
+                    assert!(page.commands.is_empty());
+                    assert!(page.pending_activities.is_empty());
+                    assert!(page.messages.is_empty());
+                    assert!(page.elapsed_since_task_delivery_at_send.is_none());
+                    assert!(page.sdk_metadata.is_none());
+                    joined.extend(page.commands_and_events.iter().cloned());
+                }
+                joined.extend(final_page.commands_and_events.iter().cloned());
+                assert_eq!(
+                    joined, items,
+                    "every attempt resends the full stream from page 0"
+                );
+
+                let at_send =
+                    Duration::try_from(final_page.elapsed_since_task_delivery_at_send.unwrap())
+                        .unwrap();
+                // Never below the value the item offsets were bounded by.
+                assert!(at_send >= elapsed);
+                final_elapsed.push(at_send);
+            }
+            // The resend reports the later send time.
+            assert!(final_elapsed[1] > final_elapsed[0]);
+        }
+
+        #[tokio::test]
+        async fn ordered_completion_over_size_limit_fails_without_sending() {
+            let (client, captured) = capturing_client(0).await;
+            let err = client
+                .complete_workflow_task(
+                    ordered_completion(
+                        ordered_items(12, 512 * 1024),
+                        vec![],
+                        Duration::from_millis(1),
+                        Some(1024 * 1024),
+                    ),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect_err("completion over the namespace limit must fail");
+            assert!(err.metadata().contains_key(REQUEST_TOO_LARGE_KEY));
+            assert!(captured.lock().unwrap().is_empty(), "no pages were sent");
         }
     }
 }
