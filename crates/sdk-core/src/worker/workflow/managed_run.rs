@@ -2250,8 +2250,14 @@ impl ManagedRun {
         let about_to_issue_evict = self.trying_to_evict.is_some();
         let has_activation = self.activation().is_some();
         // A run can hold a WFT with nothing outstanding to lang, e.g. while it waits on local
-        // activities, so the WFT is checked on its own.
-        if has_activation || about_to_issue_evict || self.wft.is_some() || self.more_pending_work()
+        // activities, so the WFT is checked on its own. Uncommitted local progress is too: its
+        // guessed events must be committed or discarded (by eviction) before a server task can be
+        // applied on top of them.
+        if has_activation
+            || about_to_issue_evict
+            || self.wft.is_some()
+            || self.progress.is_some()
+            || self.more_pending_work()
         {
             debug!(run_id = %self.run_id(),
                    "Got new WFT for a run with outstanding work, buffering it act: {:?} wft: {:?} about to evict: {:?}", &self.activation(), &self.wft, about_to_issue_evict);
@@ -2423,7 +2429,7 @@ impl ManagedRun {
                 match r {
                     // After each run update, check if it's ready to handle any buffered task
                     None | Some(ActivationOrAuto::Autocomplete { .. })
-                        if !self.has_any_pending_work(true) =>
+                        if !self.has_any_pending_work(true) && self.progress.is_none() =>
                     {
                         if let Some(bufft) = self.task_buffer.get_next_wft() {
                             self.incoming_wft(bufft)
