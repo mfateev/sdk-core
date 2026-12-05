@@ -9,6 +9,7 @@ use crate::{
 use anyhow::anyhow;
 use assert_matches::assert_matches;
 use futures_util::FutureExt;
+use prost::Message;
 use std::{
     env,
     sync::{
@@ -43,9 +44,12 @@ use temporalio_common::{
         },
         temporal::api::{
             common::v1::{ActivityType, Payload, RetryPolicy},
+            enums::v1::WorkflowHistoryFormat,
             enums::v1::{CommandType, EventType, RetryState as ProtoRetryState},
             failure::v1::{ActivityFailureInfo, Failure, failure::FailureInfo},
-            history::v1::history_event::Attributes::WorkflowTaskFailedEventAttributes,
+            history::v1::history_event::Attributes::{
+                WorkflowTaskCompletedEventAttributes, WorkflowTaskFailedEventAttributes,
+            },
             sdk::v1::UserMetadata,
             workflowservice::v1::{
                 DescribeWorkerDeploymentRequest, SetWorkerDeploymentCurrentVersionRequest,
@@ -586,6 +590,251 @@ async fn cached_activity_progress_chain(namespace_disabled: bool) {
     assert_eq!(history.events[7].last_processed_event_id, 7);
     assert_eq!(history.events[10].last_processed_event_id, 10);
     assert_eq!(history.events[12].last_processed_event_id, 12);
+}
+
+/// Number of activities scheduled in the one Workflow Task of [PaginatedOrderedCompletion].
+const PAGINATED_ORDERED_ACTIVITIES: usize = 26;
+/// Input size of each of those activities. Together they make an ordered completion of ~10.4 MiB,
+/// about three times the ~3.5 MiB completion page size, while each input stays well under the
+/// per-blob size limit.
+const PAGINATED_ORDERED_INPUT_BYTES: usize = 400 * 1024;
+
+struct GatedSizedActivity {
+    release: Arc<Semaphore>,
+    executions: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[activities]
+impl GatedSizedActivity {
+    #[activity]
+    async fn gated_len(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: String,
+    ) -> Result<u64, ActivityError> {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        // Held until the Workflow Task that scheduled it has completed, so any attempt started
+        // locally is handed off as running in the final completion page.
+        let _permit = self.release.acquire().await.map_err(anyhow::Error::from)?;
+        Ok(input.len() as u64)
+    }
+}
+
+#[workflow]
+#[derive(Default)]
+struct PaginatedOrderedCompletion;
+
+#[workflow_methods]
+impl PaginatedOrderedCompletion {
+    #[run(name = "paginated_ordered_completion")]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<u64> {
+        let input = "a".repeat(PAGINATED_ORDERED_INPUT_BYTES);
+        let futs = (0..PAGINATED_ORDERED_ACTIVITIES).map(|_| {
+            ctx.execute_activity(
+                GatedSizedActivity::gated_len,
+                input.clone(),
+                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+                    .try_execute_locally(true)
+                    .build(),
+            )
+        });
+        let mut total = 0;
+        for result in temporalio_sdk::workflows::join_all(futs).await {
+            total += result?;
+        }
+        Ok(total)
+    }
+}
+
+/// An ordered (`commands_and_events`) Workflow Task completion too large for one gRPC request is
+/// split into pages that the server joins before processing. The workflow schedules enough
+/// large-input activities in its first Workflow Task that the ordered completion spans several
+/// pages, with pending activity handoffs (whose positions refer to the joined stream) on the final
+/// page; every activity then completes exactly once and the workflow finishes.
+///
+/// Needs a server that accepts paginated ordered completions, with
+/// `history.enableWorkflowTaskCompletionPagination` and a raised `system.transactionSizeLimit`,
+/// so it runs only when `TEMPORAL_PAGINATION_SERVER` is set.
+#[tokio::test]
+async fn ordered_workflow_task_completion_is_paginated() {
+    if env::var("TEMPORAL_PAGINATION_SERVER").is_err() {
+        return;
+    }
+    let wf_name = "paginated_ordered_completion";
+    let mut starter = CoreWfStarter::new(wf_name);
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(10));
+    let deployment_name = format!("deployment-{}", starter.get_task_queue());
+    let version = WorkerDeploymentVersion::builder()
+        .deployment_name(deployment_name.clone())
+        .build_id("pagination-test".to_owned())
+        .build();
+    starter.sdk_config.deployment_options = WorkerDeploymentOptions::new(version)
+        .use_worker_versioning(true)
+        .default_versioning_behavior(VersioningBehavior::Pinned)
+        .build();
+    let release = Arc::new(Semaphore::new(0));
+    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    starter
+        .sdk_config
+        .register_activities(GatedSizedActivity {
+            release: release.clone(),
+            executions: executions.clone(),
+        })
+        .register_workflow::<PaginatedOrderedCompletion>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    let client = starter.get_core_client().await;
+    let shutdown = worker.inner_mut().shutdown_handle();
+    let driver = async {
+        let deployment = eventually(
+            async || {
+                client
+                    .connection()
+                    .clone()
+                    .describe_worker_deployment(
+                        DescribeWorkerDeploymentRequest {
+                            namespace: client.namespace(),
+                            deployment_name: deployment_name.clone(),
+                        }
+                        .into_request(),
+                    )
+                    .await
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        #[allow(deprecated)]
+        client
+            .connection()
+            .clone()
+            .set_worker_deployment_current_version(
+                SetWorkerDeploymentCurrentVersionRequest {
+                    namespace: client.namespace(),
+                    deployment_name: deployment_name.clone(),
+                    version: format!("{deployment_name}.pagination-test"),
+                    conflict_token: deployment.conflict_token,
+                    ..Default::default()
+                }
+                .into_request(),
+            )
+            .await
+            .unwrap();
+        client
+            .start_workflow(
+                UntypedWorkflow::new(wf_name),
+                RawValue::new(vec![]),
+                starter.workflow_options.clone(),
+            )
+            .await
+            .unwrap();
+        let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+        eventually(
+            || async {
+                let events = handle
+                    .fetch_history(Default::default())
+                    .into_events()
+                    .await?;
+                events
+                    .iter()
+                    .any(|event| event.event_type() == EventType::WorkflowTaskCompleted)
+                    .then_some(())
+                    .ok_or_else(|| anyhow!("the paginated Workflow Task has not completed"))
+            },
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        release.add_permits(PAGINATED_ORDERED_ACTIVITIES);
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            starter.wait_for_default_wf_finish(),
+        )
+        .await
+        .expect("paginated ordered workflow did not finish")
+        .unwrap();
+        shutdown();
+        result
+    };
+    let (wf_result, result) = tokio::time::timeout(Duration::from_secs(90), async {
+        join!(driver, worker.inner_mut().run())
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+
+    let history = starter.get_history().await;
+    let events = &history.events;
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_type() == EventType::WorkflowTaskFailed),
+        "no Workflow Task may fail"
+    );
+    let first_completed = events
+        .iter()
+        .position(|event| event.event_type() == EventType::WorkflowTaskCompleted)
+        .expect("a Workflow Task completed");
+    // The first completion selected an ordered history format, so it was sent as
+    // commands_and_events rather than legacy commands.
+    let Some(WorkflowTaskCompletedEventAttributes(attrs)) =
+        events[first_completed].attributes.as_ref()
+    else {
+        panic!("WorkflowTaskCompleted has its attributes");
+    };
+    assert!(
+        matches!(
+            WorkflowHistoryFormat::try_from(attrs.workflow_history_format),
+            Ok(WorkflowHistoryFormat::CommandsAndEvents | WorkflowHistoryFormat::EventDriven)
+        ),
+        "expected an ordered history format, got {:?}",
+        attrs.workflow_history_format
+    );
+    // Every activity was scheduled by that one completion, in ordered position before its
+    // WorkflowTaskCompleted event, and together their commands far exceed one page, so the
+    // completion must have been paginated.
+    let scheduled: Vec<_> = events[..first_completed]
+        .iter()
+        .filter(|event| event.event_type() == EventType::ActivityTaskScheduled)
+        .collect();
+    assert_eq!(scheduled.len(), PAGINATED_ORDERED_ACTIVITIES);
+    let scheduled_bytes: usize = scheduled.iter().map(|event| event.encoded_len()).sum();
+    assert!(
+        scheduled_bytes > 2 * 4 * 1024 * 1024,
+        "the ordered completion ({scheduled_bytes} bytes) must span several pages"
+    );
+    let count = |event_type| {
+        events
+            .iter()
+            .filter(|event| event.event_type() == event_type)
+            .count()
+    };
+    assert_eq!(
+        count(EventType::ActivityTaskScheduled),
+        PAGINATED_ORDERED_ACTIVITIES
+    );
+    assert_eq!(
+        count(EventType::ActivityTaskStarted),
+        PAGINATED_ORDERED_ACTIVITIES
+    );
+    assert_eq!(
+        count(EventType::ActivityTaskCompleted),
+        PAGINATED_ORDERED_ACTIVITIES
+    );
+    assert_eq!(count(EventType::WorkflowExecutionCompleted), 1);
+    // A running attempt handed off by position is adopted, not dispatched again, so a misplaced
+    // scheduled_command_position would show up as an extra execution.
+    assert_eq!(
+        executions.load(Ordering::SeqCst),
+        PAGINATED_ORDERED_ACTIVITIES
+    );
+    assert_eq!(
+        wf_result.payloads[0].data,
+        (PAGINATED_ORDERED_ACTIVITIES * PAGINATED_ORDERED_INPUT_BYTES)
+            .to_string()
+            .into_bytes()
+    );
 }
 
 struct FailFirstPrecommitActivity {
