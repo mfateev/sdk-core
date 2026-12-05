@@ -540,7 +540,8 @@ impl Workflows {
                                 last_attempt_complete_offset: route.last_attempt_complete_offset.map(|offset| offset.try_into().expect("Workflow Task elapsed time fits protobuf duration")),
                                 next_attempt_schedule_offset: route.next_attempt_schedule_offset.map(|offset| offset.try_into().expect("Workflow Task elapsed time fits protobuf duration")),
                                 last_heartbeat_details: route.last_heartbeat_details.clone().map(|payloads| temporalio_common::protos::temporal::api::common::v1::Payloads { payloads }),
-                                ..Default::default()
+                                // Offsets in this completion are measured from Workflow Task delivery.
+                                last_heartbeat_update_offset: route.last_heartbeat_at.map(|at| at.saturating_duration_since(route.workflow_task_started).try_into().expect("Workflow Task elapsed time fits protobuf duration")),
                             }
                         })
                         .collect()

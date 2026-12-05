@@ -4,6 +4,7 @@ mod event_groups;
 mod local_activity_workflow_task;
 mod local_execution_routing;
 mod nexus_operations;
+mod precommit_activities;
 mod queries;
 mod query_eviction;
 mod replay_flag;

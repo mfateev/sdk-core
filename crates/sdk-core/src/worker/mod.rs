@@ -1427,17 +1427,14 @@ impl Worker {
             if tt.is_precommit_activity_task() {
                 at_mgr.record_precommit_heartbeat(&details);
                 if let Some(workflows) = self.task_subsystems.workflows.as_ref()
-                    && let Some((task, payloads)) =
-                        workflows.record_precommit_activity_heartbeat(&tt, details.details)
+                    && let Some((task, _)) =
+                        workflows.record_precommit_activity_heartbeat(&tt, details.details.clone())
+                    && let Err(e) =
+                        at_mgr.record_bound_precommit_heartbeat(details, task.task_token)
                 {
-                    let client = self.client.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) =
-                            client.record_activity_heartbeat(task, Some(payloads)).await
-                        {
-                            warn!(?error, "Could not forward precommit activity heartbeat");
-                        }
-                    });
+                    // Once bound to a server token, heartbeats go through the heartbeat manager
+                    // so they are throttled and cancellation reaches lang.
+                    warn!(task_token = %tt, details = ?e, "Activity heartbeat failed.");
                 }
                 return;
             }

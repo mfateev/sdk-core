@@ -1772,13 +1772,16 @@ impl ManagedRun {
                     )
                 }
                 aer::Status::Failed(failure) => {
-                    let retry_state = if failure.failure.as_ref().is_some_and(|failure| {
-                        matches!(failure.failure_info.as_ref(), Some(FailureInfo::ApplicationFailureInfo(info)) if info.non_retryable)
-                    }) {
-                        RetryState::NonRetryableFailure
-                    } else {
-                        RetryState::MaximumAttemptsReached
-                    };
+                    let retry_policy = self
+                        .precommit_activities
+                        .lock()
+                        .get(&completed.local_task_token)
+                        .map(|route| route.task.retry_policy.clone().unwrap_or_default());
+                    let retry_state = precommit_failure_retry_state(
+                        retry_policy,
+                        completed.attempt,
+                        failure.failure.as_ref(),
+                    );
                     (
                         EventType::ActivityTaskFailed,
                         history_event::Attributes::ActivityTaskFailedEventAttributes(
@@ -2270,8 +2273,14 @@ impl ManagedRun {
         let about_to_issue_evict = self.trying_to_evict.is_some();
         let has_activation = self.activation().is_some();
         // A run can hold a WFT with nothing outstanding to lang, e.g. while it waits on local
-        // activities, so the WFT is checked on its own.
-        if has_activation || about_to_issue_evict || self.wft.is_some() || self.more_pending_work()
+        // activities, so the WFT is checked on its own. Uncommitted local progress is too: its
+        // guessed events must be committed or discarded (by eviction) before a server task can be
+        // applied on top of them.
+        if has_activation
+            || about_to_issue_evict
+            || self.wft.is_some()
+            || self.progress.is_some()
+            || self.more_pending_work()
         {
             debug!(run_id = %self.run_id(),
                    "Got new WFT for a run with outstanding work, buffering it act: {:?} wft: {:?} about to evict: {:?}", &self.activation(), &self.wft, about_to_issue_evict);
@@ -2443,7 +2452,7 @@ impl ManagedRun {
                 match r {
                     // After each run update, check if it's ready to handle any buffered task
                     None | Some(ActivationOrAuto::Autocomplete { .. })
-                        if !self.has_any_pending_work(true) =>
+                        if !self.has_any_pending_work(true) && self.progress.is_none() =>
                     {
                         if let Some(bufft) = self.task_buffer.get_next_wft() {
                             self.incoming_wft(bufft)
@@ -3210,6 +3219,35 @@ fn completion_history_format(selected: i32, behavior: VersioningBehavior) -> i32
     }
 }
 
+/// Retry state recorded for a precommit activity failure that will not be retried, derived from
+/// the activity's retry policy the same way the server would derive it.
+fn precommit_failure_retry_state(
+    retry_policy: Option<temporalio_common::protos::temporal::api::common::v1::RetryPolicy>,
+    attempt: i32,
+    failure: Option<&Failure>,
+) -> RetryState {
+    let application_failure = failure.and_then(|failure| match failure.failure_info.as_ref() {
+        Some(FailureInfo::ApplicationFailureInfo(info)) => Some(info),
+        _ => None,
+    });
+    let Some(retry_policy) = retry_policy else {
+        // The route is gone, so only the failure itself is known.
+        return if application_failure.is_some_and(|info| info.non_retryable) {
+            RetryState::NonRetryableFailure
+        } else {
+            RetryState::MaximumAttemptsReached
+        };
+    };
+    let attempt = NonZero::new(attempt.try_into().unwrap_or(1)).unwrap_or(NonZero::<u32>::MIN);
+    match ValidatedRetryPolicy::from_proto_with_defaults(retry_policy)
+        .retry_decision(attempt, application_failure)
+    {
+        Err(state) => state,
+        // Not expected: a retryable failure is retried locally or handed to the server.
+        Ok(_) => RetryState::Unspecified,
+    }
+}
+
 fn sorted(names: &[String]) -> Vec<String> {
     let mut v = names.to_vec();
     v.sort();
@@ -3221,7 +3259,68 @@ mod tests {
     use super::{
         TaskStorageMetrics, completion_history_format, effective_versioning_behavior,
         log_workflow_task_duration, parse_wft_duration_warn_threshold,
+        precommit_failure_retry_state,
     };
+    use temporalio_common::protos::temporal::api::{
+        common::v1::RetryPolicy,
+        enums::v1::RetryState,
+        failure::v1::{ApplicationFailureInfo, Failure, failure::FailureInfo},
+    };
+
+    fn app_failure(error_type: &str, non_retryable: bool) -> Failure {
+        Failure {
+            message: "boom".to_owned(),
+            failure_info: Some(FailureInfo::ApplicationFailureInfo(
+                ApplicationFailureInfo {
+                    r#type: error_type.to_owned(),
+                    non_retryable,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn precommit_failure_retry_state_follows_retry_policy() {
+        let policy = RetryPolicy {
+            maximum_attempts: 3,
+            non_retryable_error_types: vec!["FatalError".to_owned()],
+            ..Default::default()
+        };
+        // Error type listed as non-retryable by the policy, on the first attempt.
+        assert_eq!(
+            precommit_failure_retry_state(
+                Some(policy.clone()),
+                1,
+                Some(&app_failure("FatalError", false))
+            ),
+            RetryState::NonRetryableFailure
+        );
+        // Non-retryable type takes precedence on the last allowed attempt, as on the server.
+        assert_eq!(
+            precommit_failure_retry_state(
+                Some(policy.clone()),
+                3,
+                Some(&app_failure("FatalError", false))
+            ),
+            RetryState::NonRetryableFailure
+        );
+        // Explicitly non-retryable failure.
+        assert_eq!(
+            precommit_failure_retry_state(
+                Some(policy.clone()),
+                1,
+                Some(&app_failure("Other", true))
+            ),
+            RetryState::NonRetryableFailure
+        );
+        // Attempts exhausted for a retryable failure.
+        assert_eq!(
+            precommit_failure_retry_state(Some(policy), 3, Some(&app_failure("Other", false))),
+            RetryState::MaximumAttemptsReached
+        );
+    }
     use crate::worker::workflow::{WFCommand, WFCommandVariant};
     use std::{
         fmt::Write,

@@ -55,6 +55,10 @@ enum HeartbeatAction {
 #[derive(Debug)]
 struct ValidActivityHeartbeat {
     task_token: TaskToken,
+    /// Token to send heartbeats to the server with, if different from `task_token` (the token lang
+    /// knows the activity by). Precommit activities handed off to the server keep their local
+    /// token in lang but must heartbeat with the server-issued one.
+    report_token: Option<TaskToken>,
     details: Vec<Payload>,
     throttle_interval: Duration,
     timeout_resetter: Option<Arc<Notify>>,
@@ -68,6 +72,7 @@ enum HeartbeatExecutorAction {
     /// Report heartbeat to the server
     Report {
         task_token: TaskToken,
+        report_token: Option<TaskToken>,
         details: Vec<Payload>,
         resource_id: String,
     },
@@ -149,13 +154,17 @@ impl ActivityHeartbeatManager {
                             }
                             HeartbeatExecutorAction::Report {
                                 task_token: tt,
+                                report_token,
                                 details,
                                 resource_id,
                             } => {
+                                // Cancels go to lang under `tt`; the server knows the activity by
+                                // `report_token` when one is set.
+                                let server_token = report_token.unwrap_or_else(|| tt.clone());
                                 match sg
                                     .record_activity_heartbeat(
                                         TaskInfo {
-                                            task_token: tt.clone(),
+                                            task_token: server_token.clone(),
                                             resource_id: resource_id.clone(),
                                         },
                                         details.into_payloads(),
@@ -213,7 +222,7 @@ impl ActivityHeartbeatManager {
                                             if let Err(fe) = sg
                                                 .fail_activity_task(
                                                     TaskInfo {
-                                                        task_token: tt.clone(),
+                                                        task_token: server_token,
                                                         resource_id,
                                                     },
                                                     ActivityTaskFailedCause::PayloadsTooLarge,
@@ -263,6 +272,7 @@ impl ActivityHeartbeatManager {
     pub(super) fn record(
         &self,
         hb: ActivityHeartbeat,
+        report_token: Option<TaskToken>,
         throttle_interval: Duration,
         timeout_resetter: Option<Arc<Notify>>,
         resource_id: String,
@@ -270,6 +280,7 @@ impl ActivityHeartbeatManager {
         self.heartbeat_tx
             .send(HeartbeatAction::SendHeartbeat(ValidActivityHeartbeat {
                 task_token: hb.task_token.into(),
+                report_token,
                 details: hb.details,
                 throttle_interval,
                 timeout_resetter,
@@ -322,6 +333,7 @@ struct ActivityHeartbeatState {
     throttled_cancellation_token: Option<CancellationToken>,
     timeout_resetter: Option<Arc<Notify>>,
     resource_id: String,
+    report_token: Option<TaskToken>,
 }
 
 impl ActivityHeartbeatState {
@@ -379,10 +391,12 @@ impl HeartbeatStreamState {
                     throttled_cancellation_token: None,
                     timeout_resetter: hb.timeout_resetter,
                     resource_id: hb.resource_id.clone(),
+                    report_token: hb.report_token.clone(),
                 };
                 e.insert(state);
                 Some(HeartbeatExecutorAction::Report {
                     task_token: hb.task_token,
+                    report_token: hb.report_token,
                     details: hb.details,
                     resource_id: hb.resource_id,
                 })
@@ -391,6 +405,7 @@ impl HeartbeatStreamState {
                 let state = o.get_mut();
                 state.last_recorded_details = Some(hb.details);
                 state.timeout_resetter = hb.timeout_resetter;
+                state.report_token = hb.report_token;
                 None
             }
         }
@@ -432,6 +447,7 @@ impl HeartbeatStreamState {
                     state.is_record_in_flight = true;
                     Some(HeartbeatExecutorAction::Report {
                         task_token: tt,
+                        report_token: state.report_token.clone(),
                         details,
                         resource_id: state.resource_id.clone(),
                     })
@@ -465,6 +481,7 @@ impl HeartbeatStreamState {
                 self.tt_needs_flush.insert(tt.clone(), on_complete);
                 return Some(HeartbeatExecutorAction::Report {
                     task_token: tt,
+                    report_token: state.report_token,
                     details: last_deets,
                     resource_id: state.resource_id,
                 });
@@ -653,6 +670,7 @@ mod test {
                     external_payloads: Default::default(),
                 }],
             },
+            None,
             // Mimic the same delay we would apply in activity task manager
             throttle_interval,
             None,

@@ -611,6 +611,25 @@ impl WorkerActivityTasks {
         &self,
         details: ActivityHeartbeat,
     ) -> Result<(), ActivityHeartbeatError> {
+        self.record_heartbeat_reporting_as(details, None)
+    }
+
+    /// Record a heartbeat for a precommit activity that has been handed off to the server. The
+    /// heartbeat is throttled like any other under the local token lang knows, but reported to the
+    /// server with `server_token`; cancellation learned from the response is delivered to lang.
+    pub(crate) fn record_bound_precommit_heartbeat(
+        &self,
+        details: ActivityHeartbeat,
+        server_token: TaskToken,
+    ) -> Result<(), ActivityHeartbeatError> {
+        self.record_heartbeat_reporting_as(details, Some(server_token))
+    }
+
+    fn record_heartbeat_reporting_as(
+        &self,
+        details: ActivityHeartbeat,
+        report_token: Option<TaskToken>,
+    ) -> Result<(), ActivityHeartbeatError> {
         // TODO: Propagate these back as cancels. Silent fails is too nonobvious
         let (heartbeat_timeout, timeout_resetter, resource_id) = {
             let mut outstanding_activity_tasks = self.outstanding_activity_tasks.lock();
@@ -643,8 +662,13 @@ impl WorkerActivityTasks {
         };
         let throttle_interval =
             std::cmp::min(throttle_interval, self.max_heartbeat_throttle_interval);
-        self.heartbeat_manager
-            .record(details, throttle_interval, timeout_resetter, resource_id)
+        self.heartbeat_manager.record(
+            details,
+            report_token,
+            throttle_interval,
+            timeout_resetter,
+            resource_id,
+        )
     }
 
     /// Returns a handle that the workflows management side can use to interact with this manager
