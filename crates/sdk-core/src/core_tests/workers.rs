@@ -9,7 +9,7 @@ use crate::{
         test_worker_cfg,
     },
     worker::{
-        self, PollerBehavior,
+        self, PollerBehavior, WorkerVersioningStrategy,
         client::{
             MockWorkerClient,
             mocks::{
@@ -39,11 +39,14 @@ use temporalio_common::{
             nexus::{NexusOperationErrorState, NexusTaskCompletion, nexus_task_completion},
             workflow_activation::workflow_activation_job,
             workflow_commands::{CompleteWorkflowExecution, StartTimer, workflow_command},
-            workflow_completion::WorkflowActivationCompletion,
+            workflow_completion::{WorkflowActivationCompletion, workflow_activation_completion},
         },
         temporal::api::{
             common::v1::{ActivityType, WorkflowExecution},
-            enums::v1::{EventType, NexusHandlerErrorRetryBehavior, WorkflowHistoryFormat},
+            enums::v1::{
+                EventType, NexusHandlerErrorRetryBehavior, VersioningBehavior,
+                WorkflowHistoryFormat,
+            },
             failure::v1::{
                 ApplicationFailureInfo, CanceledFailureInfo, Failure, NexusHandlerFailureInfo,
                 TimeoutFailureInfo, failure::FailureInfo,
@@ -67,7 +70,7 @@ use temporalio_common::{
         },
     },
     telemetry::{CoreTelemetry, Logger, TelemetryOptions, telemetry_init},
-    worker::WorkerTaskTypes,
+    worker::{WorkerDeploymentOptions, WorkerDeploymentVersion, WorkerTaskTypes},
 };
 use tokio::sync::{Barrier, Notify, watch};
 use uuid::Uuid;
@@ -124,6 +127,80 @@ async fn opted_local_timer_fires_within_one_ordered_workflow_task() {
     ))
     .await
     .unwrap();
+    core.drain_pollers_and_shutdown_ref().await;
+}
+
+#[rstest::rstest]
+#[case::reported_auto_upgrade(
+    VersioningBehavior::AutoUpgrade,
+    WorkflowHistoryFormat::CommandsAndEvents
+)]
+#[case::reported_pinned(VersioningBehavior::Pinned, WorkflowHistoryFormat::EventDriven)]
+#[tokio::test]
+async fn event_driven_requires_reported_pinned_behavior(
+    #[case] reported: VersioningBehavior,
+    #[case] expected_format: WorkflowHistoryFormat,
+) {
+    let capabilities = temporalio_common::protos::temporal::api::workflowservice::v1::get_system_info_response::Capabilities {
+        workflow_commands_and_events: true,
+        workflow_progress_commit: true,
+        ..*DEFAULT_TEST_CAPABILITIES
+    };
+    let mut mock = mock_worker_client_with_capabilities(capabilities);
+    mock.expect_describe_namespace().returning(|| {
+        Ok(DescribeNamespaceResponse {
+            namespace_info: Some(NamespaceInfo {
+                capabilities: Some(Capabilities {
+                    workflow_progress_commit: true,
+                    ..Capabilities::default()
+                }),
+                ..NamespaceInfo::default()
+            }),
+            ..DescribeNamespaceResponse::default()
+        })
+    });
+    let mut polls =
+        MockPollCfg::from_resp_batches("fakeid", canned_histories::single_timer("1"), [1], mock);
+    polls.completion_asserts_from_expectations(|mut asserts| {
+        asserts.then(move |completion| {
+            assert_eq!(completion.versioning_behavior, reported);
+            assert_eq!(completion.workflow_history_format, expected_format as i32);
+        });
+    });
+    polls.enforce_correct_number_of_polls = false;
+    polls.make_poll_stream_interminable = true;
+    let mut mocks = build_mock_pollers(polls);
+    mocks.worker_cfg(|wc| {
+        wc.versioning_strategy = WorkerVersioningStrategy::WorkerDeploymentBased(
+            WorkerDeploymentOptions::new(
+                WorkerDeploymentVersion::builder()
+                    .deployment_name("deployment")
+                    .build_id("1.0")
+                    .build(),
+            )
+            .use_worker_versioning(true)
+            .default_versioning_behavior(VersioningBehavior::Pinned.into())
+            .build(),
+        );
+    });
+    let core = mock_worker(mocks);
+    core.validate().await.unwrap();
+
+    let activation = core.poll_workflow_activation().await.unwrap();
+    let mut completion = WorkflowActivationCompletion::from_cmd(
+        activation.run_id,
+        workflow_command::Variant::StartTimer(StartTimer {
+            seq: 1,
+            start_to_fire_timeout: Some(prost_dur!(from_secs(1))),
+            ..Default::default()
+        }),
+    );
+    if let Some(workflow_activation_completion::Status::Successful(success)) =
+        completion.status.as_mut()
+    {
+        success.versioning_behavior = reported as i32;
+    }
+    core.complete_workflow_activation(completion).await.unwrap();
     core.drain_pollers_and_shutdown_ref().await;
 }
 

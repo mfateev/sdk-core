@@ -170,14 +170,14 @@ impl ManagedRun {
         let config = basics.worker_config.clone();
         let ordered_completion_supported = basics.capabilities.workflow_commands_and_events;
         // A later server Workflow Task may run on another worker, so only a
-        // deployment-pinned execution can select the new history format.
+        // deployment-pinned execution can use the new history format. Whether the run is pinned
+        // is only known from the behavior lang reports on completion, so EVENT_DRIVEN is selected
+        // tentatively here and downgraded at completion if that behavior is not Pinned.
         let progress_commit_supported = basics.capabilities.workflow_progress_commit
             && matches!(
                 &config.versioning_strategy,
                 crate::worker::WorkerVersioningStrategy::WorkerDeploymentBased(options)
                     if options.use_worker_versioning
-                        && options.default_versioning_behavior
-                            == Some(VersioningBehavior::Pinned.into())
             );
         let wfm = WorkflowManager::new(basics);
         let mut me = Self {
@@ -2591,6 +2591,23 @@ impl ManagedRun {
             };
 
             let attempt = self.wft.as_ref().map(|t| t.info.attempt).unwrap_or(1);
+            // The server accepts EVENT_DRIVEN only from a Pinned completion. Core picked the
+            // format before lang reported its behavior, so fall back to COMMANDS_AND_EVENTS,
+            // which behaves identically within the task and never anchors progress commits.
+            let effective_behavior = effective_versioning_behavior(
+                data.versioning_behavior,
+                self.config
+                    .versioning_strategy
+                    .default_versioning_behavior(),
+            );
+            if let Some(task) = self.wft.as_mut()
+                && task.info.previous_started_event_id == 0
+            {
+                task.info.workflow_history_format = completion_history_format(
+                    task.info.workflow_history_format,
+                    effective_behavior,
+                );
+            }
             ActivationCompleteOutcome::ReportWFTSuccess(ServerCommandsWithWorkflowInfo {
                 task_token: data.task_token,
                 workflow_id,
@@ -3135,6 +3152,30 @@ fn parse_wft_duration_warn_threshold(value: Option<String>) -> Duration {
         .unwrap_or(Duration::from_secs(5))
 }
 
+/// The behavior reported on a completion, with the worker default substituted for an unspecified
+/// one, matching what is sent to the server.
+fn effective_versioning_behavior(
+    reported: VersioningBehavior,
+    default: Option<VersioningBehavior>,
+) -> VersioningBehavior {
+    match default {
+        Some(default) if reported == VersioningBehavior::Unspecified => default,
+        _ => reported,
+    }
+}
+
+/// The history format to complete a first Workflow Task with, given the format Core selected for
+/// it and the effective versioning behavior of the completion.
+fn completion_history_format(selected: i32, behavior: VersioningBehavior) -> i32 {
+    if selected == WorkflowHistoryFormat::EventDriven as i32
+        && behavior != VersioningBehavior::Pinned
+    {
+        WorkflowHistoryFormat::CommandsAndEvents as i32
+    } else {
+        selected
+    }
+}
+
 fn sorted(names: &[String]) -> Vec<String> {
     let mut v = names.to_vec();
     v.sort();
@@ -3144,7 +3185,8 @@ fn sorted(names: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TaskStorageMetrics, log_workflow_task_duration, parse_wft_duration_warn_threshold,
+        TaskStorageMetrics, completion_history_format, effective_versioning_behavior,
+        log_workflow_task_duration, parse_wft_duration_warn_threshold,
     };
     use crate::worker::workflow::{WFCommand, WFCommandVariant};
     use std::{
@@ -3154,6 +3196,9 @@ mod tests {
         time::Duration,
     };
     use temporalio_common::protos::coresdk::common::ExternalStorageMetrics;
+    use temporalio_common::protos::temporal::api::enums::v1::{
+        VersioningBehavior, WorkflowHistoryFormat,
+    };
     use tracing::{
         Event, Level, Metadata, Subscriber,
         field::{Field, Visit},
@@ -3213,6 +3258,43 @@ mod tests {
             log_workflow_task_duration("run-1", "MyWorkflow", 12, 3, 4096, duration, storage);
         });
         sub.events.lock().unwrap().drain(..).next()
+    }
+
+    #[test]
+    fn event_driven_follows_reported_versioning_behavior() {
+        let event_driven = WorkflowHistoryFormat::EventDriven as i32;
+        let format = |reported| {
+            completion_history_format(
+                event_driven,
+                effective_versioning_behavior(reported, Some(VersioningBehavior::Pinned)),
+            )
+        };
+        // Worker default Pinned, workflow overrides to AutoUpgrade.
+        assert_eq!(
+            format(VersioningBehavior::AutoUpgrade),
+            WorkflowHistoryFormat::CommandsAndEvents as i32
+        );
+        assert_eq!(format(VersioningBehavior::Pinned), event_driven);
+        assert_eq!(format(VersioningBehavior::Unspecified), event_driven);
+        // Worker default AutoUpgrade, workflow overrides to Pinned.
+        assert_eq!(
+            completion_history_format(
+                event_driven,
+                effective_versioning_behavior(
+                    VersioningBehavior::Pinned,
+                    Some(VersioningBehavior::AutoUpgrade)
+                ),
+            ),
+            event_driven
+        );
+        // Other formats are left alone.
+        assert_eq!(
+            completion_history_format(
+                WorkflowHistoryFormat::CommandsAndEvents as i32,
+                VersioningBehavior::AutoUpgrade
+            ),
+            WorkflowHistoryFormat::CommandsAndEvents as i32
+        );
     }
 
     #[test]
