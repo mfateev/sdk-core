@@ -1,6 +1,6 @@
 use std::{num::NonZero, time::Duration};
 use temporalio_common::protos::temporal::api::{
-    common::v1::RetryPolicy, failure::v1::ApplicationFailureInfo,
+    common::v1::RetryPolicy, enums::v1::RetryState, failure::v1::ApplicationFailureInfo,
 };
 
 /// Represents a retry policy where all fields have valid values. Durations are stored in std type.
@@ -70,27 +70,39 @@ impl ValidatedRetryPolicy {
         attempt_number: NonZero<u32>,
         application_failure: Option<&ApplicationFailureInfo>,
     ) -> Option<Duration> {
-        if self.maximum_attempts > 0 && attempt_number.get() >= self.maximum_attempts {
-            return None;
-        }
+        self.retry_decision(attempt_number, application_failure)
+            .ok()
+    }
 
+    /// Like [Self::should_retry], but when no retry should be performed returns the
+    /// [RetryState] explaining why, using the same precedence as the server: a non-retryable
+    /// failure is reported as such even on the last allowed attempt.
+    pub(crate) fn retry_decision(
+        &self,
+        attempt_number: NonZero<u32>,
+        application_failure: Option<&ApplicationFailureInfo>,
+    ) -> Result<Duration, RetryState> {
         let non_retryable = application_failure
             .map(|f| f.non_retryable)
             .unwrap_or_default();
         if non_retryable {
-            return None;
+            return Err(RetryState::NonRetryableFailure);
         }
 
         let err_type_str = application_failure.map_or("", |f| &f.r#type);
         for pat in &self.non_retryable_error_types {
             if err_type_str.to_lowercase() == pat.to_lowercase() {
-                return None;
+                return Err(RetryState::NonRetryableFailure);
             }
+        }
+
+        if self.maximum_attempts > 0 && attempt_number.get() >= self.maximum_attempts {
+            return Err(RetryState::MaximumAttemptsReached);
         }
 
         if let Some(explicit_delay) = application_failure.and_then(|af| af.next_retry_delay) {
             match explicit_delay.try_into() {
-                Ok(delay) => return Some(delay),
+                Ok(delay) => return Ok(delay),
                 Err(e) => error!(
                     "Failed to convert retry delay of application failure. Normal delay calculation will be used. Conversion error: `{}`. Application failure: {:?}",
                     e, application_failure
@@ -99,7 +111,7 @@ impl ValidatedRetryPolicy {
         }
 
         if attempt_number.get() == 1 {
-            return Some(self.initial_interval);
+            return Ok(self.initial_interval);
         }
 
         let delay = i32::try_from(attempt_number.get())
@@ -111,7 +123,7 @@ impl ValidatedRetryPolicy {
             .map(|interval| interval.min(self.maximum_interval))
             .unwrap_or(self.maximum_interval);
 
-        Some(delay)
+        Ok(delay)
     }
 }
 
