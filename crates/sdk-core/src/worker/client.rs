@@ -85,6 +85,13 @@ const WFT_COMPLETION_PAGE_RESEND_BACKOFF: ExponentialBuilder = ExponentialBuilde
 /// namespace's recombined completion-size limit, so the workflow layer reports it as
 /// `REQUEST_TOO_LARGE`.
 pub(crate) static REQUEST_TOO_LARGE_KEY: &str = "request-too-large";
+/// Marker set on an error returned by `commit_workflow_progress` when the progress batch was
+/// certainly not committed: it was rejected before sending, an intermediate page failed (the server
+/// commits nothing before the final page), or the server reported the page buffer lost. Errors
+/// without it come from the final (or only) page and leave the commit outcome uncertain.
+pub(crate) static PROGRESS_NOT_COMMITTED_KEY: &str = "progress-not-committed";
+/// The server's limit on the encoded size of an unpaginated progress commit request.
+const MAX_UNPAGINATED_PROGRESS_COMMIT_SIZE: usize = 4 << 20;
 
 /// How a workflow task completion should be delivered, produced by [paginate_wft_completion].
 enum WftCompletionPages {
@@ -212,13 +219,19 @@ fn final_page_at_send(
     built_at: Instant,
 ) -> RespondWorkflowTaskCompletedRequest {
     let mut page = final_page.clone();
-    if let Some(elapsed) = page.elapsed_since_task_delivery_at_send.as_mut()
+    advance_elapsed_to_send_time(&mut page.elapsed_since_task_delivery_at_send, built_at);
+    page
+}
+
+/// Advance an elapsed-at-send duration, measured when the request was built (`built_at`), to the
+/// current time. Leaves an unset or unrepresentable value untouched.
+fn advance_elapsed_to_send_time(elapsed: &mut Option<PbDuration>, built_at: Instant) {
+    if let Some(elapsed) = elapsed.as_mut()
         && let Ok(original) = Duration::try_from(*elapsed)
         && let Ok(at_send) = PbDuration::try_from(original + built_at.elapsed())
     {
         *elapsed = at_send;
     }
-    page
 }
 
 /// Returns true if `status` carries a `WorkflowTaskCompletionBufferLostFailure` detail, the
@@ -245,6 +258,124 @@ fn wft_completion_page_request(
         predicate: is_workflow_task_completion_buffer_lost,
     });
     request
+}
+
+/// How a progress commit should be delivered, produced by [paginate_progress_commit].
+enum ProgressCommitPages {
+    /// Send as a single request: it fits within a page, or it cannot be split.
+    Single(CommitWorkflowProgressRequest),
+    /// The server buffers only the items of intermediate pages; the initiating result, pending
+    /// activities, offsets, metadata and deployment fields ride on the final page.
+    Paginated {
+        intermediate_pages: Vec<CommitWorkflowProgressRequest>,
+        final_page: CommitWorkflowProgressRequest,
+    },
+}
+
+/// Split a progress commit that may exceed `max_page_bytes` into pages that each stay under it, by
+/// distributing its `items` across intermediate pages in order.
+///
+/// Intermediate pages carry only the items plus namespace, activity task token, identity, resource
+/// ID and `expected_next_event_id`, which the server uses to key its page buffer. Everything else,
+/// including the remaining items, `pending_activities`, the initiating result, the time offsets,
+/// metadata and deployment fields, stays on the final page. The server joins the pages before
+/// committing, so `scheduled_command_position` in `pending_activities` keeps referring to the full
+/// stream and is not renumbered.
+///
+/// Falls back to [ProgressCommitPages::Single] when the request already fits, has no items to
+/// distribute, or has a single item that alone exceeds a page.
+fn paginate_progress_commit(
+    mut request: CommitWorkflowProgressRequest,
+    max_page_bytes: usize,
+) -> ProgressCommitPages {
+    if request.encoded_len() <= max_page_bytes {
+        return ProgressCommitPages::Single(request);
+    }
+    let Some(pages) = split_into_pages(&mut request.items, max_page_bytes) else {
+        return ProgressCommitPages::Single(request);
+    };
+    let intermediate_pages: Vec<_> = pages
+        .into_iter()
+        .enumerate()
+        .map(|(page_number, items)| CommitWorkflowProgressRequest {
+            namespace: request.namespace.clone(),
+            activity_task_token: request.activity_task_token.clone(),
+            identity: request.identity.clone(),
+            resource_id: request.resource_id.clone(),
+            expected_next_event_id: request.expected_next_event_id,
+            items,
+            page_number: page_number as i32,
+            intermediate_page: true,
+            ..Default::default()
+        })
+        .collect();
+    request.page_number = intermediate_pages.len() as i32;
+    request.intermediate_page = false;
+    ProgressCommitPages::Paginated {
+        intermediate_pages,
+        final_page: request,
+    }
+}
+
+/// Clone the final progress page for sending, advancing `elapsed_since_anchor_at_send` by the time
+/// since the commit was built (`built_at`), for the same reason as [final_page_at_send].
+fn final_progress_page_at_send(
+    final_page: &CommitWorkflowProgressRequest,
+    built_at: Instant,
+) -> CommitWorkflowProgressRequest {
+    let mut page = final_page.clone();
+    advance_elapsed_to_send_time(&mut page.elapsed_since_anchor_at_send, built_at);
+    page
+}
+
+/// Wraps a progress page in a request. The final (or only) page is never retried by the client:
+/// a lost response needs history inspection before any retry, because a successful commit consumes
+/// the activity token. Intermediate pages commit nothing, so they keep the normal retry policy,
+/// except for buffer loss, which `commit_workflow_progress` recovers by resending every page.
+fn progress_page_request(
+    page: CommitWorkflowProgressRequest,
+) -> tonic::Request<CommitWorkflowProgressRequest> {
+    let intermediate = page.intermediate_page;
+    let mut request = page.into_request();
+    if intermediate {
+        request.extensions_mut().insert(NoRetryOnMatching {
+            predicate: is_workflow_task_completion_buffer_lost,
+        });
+    } else {
+        request
+            .extensions_mut()
+            .insert(RetryConfigForCall(RetryOptions::no_retries()));
+    }
+    request
+}
+
+/// Mark `status` as a definite non-commit of the progress batch (see [PROGRESS_NOT_COMMITTED_KEY]).
+pub(crate) fn progress_not_committed(mut status: tonic::Status) -> tonic::Status {
+    status
+        .metadata_mut()
+        .insert(PROGRESS_NOT_COMMITTED_KEY, MetadataValue::from(0));
+    status
+}
+
+/// Returns true if a `commit_workflow_progress` error means the progress batch was certainly not
+/// committed, so the caller can fall back without inspecting history.
+pub(crate) fn is_progress_definitely_not_committed(status: &tonic::Status) -> bool {
+    status.metadata().contains_key(PROGRESS_NOT_COMMITTED_KEY)
+        || is_workflow_task_completion_buffer_lost(status)
+}
+
+/// A [CommitWorkflowProgressRequest] plus the namespace settings that govern how it is sent. The
+/// client fills in namespace, identity and deployment fields.
+#[derive(Debug, Clone)]
+pub struct WorkflowProgressCommit {
+    /// The progress commit, with its full ordered item stream.
+    pub request: CommitWorkflowProgressRequest,
+    /// Whether the namespace permits paginating the commit across multiple page requests
+    /// (the `workflow_task_completion_pagination` namespace capability).
+    pub pagination_enabled: bool,
+    /// The namespace's limit on the recombined size of a paginated request, if advertised. A
+    /// paginated commit whose buffered items exceed it is not sent.
+    pub completion_size_limit: Option<usize>,
 }
 
 /// The result of a legacy query sent via `respond_legacy_query`.
@@ -391,9 +522,14 @@ pub trait WorkerClient: Sync + Send {
         result: Option<Payloads>,
     ) -> Result<RespondActivityTaskCompletedResponse>;
     /// Atomically report a completed activity and the workflow work it produced.
+    /// Commit activity-initiated workflow progress, paginating it when allowed and needed.
+    ///
+    /// An error for which [is_progress_definitely_not_committed] holds means nothing was
+    /// committed; any other error leaves the outcome uncertain.
     async fn commit_workflow_progress(
         &self,
-        request: CommitWorkflowProgressRequest,
+        commit: WorkflowProgressCommit,
+        shutdown_token: CancellationToken,
     ) -> Result<CommitWorkflowProgressResponse>;
     /// Complete a Nexus task
     async fn complete_nexus_task(
@@ -874,24 +1010,105 @@ impl WorkerClient for WorkerClientBag {
 
     async fn commit_workflow_progress(
         &self,
-        mut request: CommitWorkflowProgressRequest,
+        commit: WorkflowProgressCommit,
+        shutdown_token: CancellationToken,
     ) -> Result<CommitWorkflowProgressResponse> {
+        // Measured from here so a final page sent later (after the intermediate pages, or on a
+        // resend) can report how much longer than the originally measured elapsed time it went out.
+        let built_at = Instant::now();
+        let WorkflowProgressCommit {
+            mut request,
+            pagination_enabled,
+            completion_size_limit,
+        } = commit;
         request.namespace = self.namespace.clone();
         request.identity = self.identity();
         request.worker_version_stamp = self.worker_version_stamp();
         request.deployment_options = self.deployment_options();
-        let mut request = request.into_request();
-        // A lost response needs history inspection before any retry because the
-        // activity token is consumed by a successful commit.
-        request
-            .extensions_mut()
-            .insert(RetryConfigForCall(RetryOptions::no_retries()));
-        Ok(self
-            .client
-            .clone()
-            .commit_workflow_progress(request)
-            .await?
-            .into_inner())
+        request.page_number = 0;
+        request.intermediate_page = false;
+
+        let pages = if pagination_enabled {
+            paginate_progress_commit(request, MAX_WFT_COMPLETION_PAGE_SIZE)
+        } else {
+            ProgressCommitPages::Single(request)
+        };
+        let (intermediate_pages, final_page) = match pages {
+            ProgressCommitPages::Single(request) => {
+                if request.encoded_len() > MAX_UNPAGINATED_PROGRESS_COMMIT_SIZE {
+                    return Err(progress_not_committed(tonic::Status::resource_exhausted(
+                        "progress commit exceeds the unpaginated request size limit",
+                    )));
+                }
+                return Ok(self
+                    .client
+                    .clone()
+                    .commit_workflow_progress(progress_page_request(request))
+                    .await?
+                    .into_inner());
+            }
+            ProgressCommitPages::Paginated {
+                intermediate_pages,
+                final_page,
+            } => (intermediate_pages, final_page),
+        };
+
+        // As for workflow task completions, the server rejects a joined batch whose buffered item
+        // bytes exceed the namespace limit, so don't send doomed pages.
+        if let Some(limit) = completion_size_limit {
+            let buffered_item_bytes: usize = intermediate_pages
+                .iter()
+                .flat_map(|page| page.items.iter().map(Message::encoded_len))
+                .sum();
+            if buffered_item_bytes > limit {
+                return Err(progress_not_committed(tonic::Status::resource_exhausted(
+                    "progress commit exceeds the namespace's recombined size limit",
+                )));
+            }
+        }
+
+        // Buffer loss is recovered by resending every page from page 0, as in
+        // `complete_workflow_task`. Nothing is committed before the final page, so any failure
+        // before it, and buffer loss on any page, is a definite non-commit. Only the final page's
+        // own failure leaves the outcome uncertain.
+        let mut backoff = WFT_COMPLETION_PAGE_RESEND_BACKOFF.build();
+        loop {
+            let send_all = async {
+                stream::iter(intermediate_pages.iter().cloned())
+                    .map(|page| {
+                        let mut client = self.client.clone();
+                        async move {
+                            client
+                                .commit_workflow_progress(progress_page_request(page))
+                                .await
+                        }
+                    })
+                    .buffer_unordered(MAX_CONCURRENT_WFT_COMPLETION_PAGES)
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .map_err(progress_not_committed)?;
+                // The final page triggers the server-side join, so it goes only after every
+                // intermediate page has been buffered.
+                self.client
+                    .clone()
+                    .commit_workflow_progress(progress_page_request(final_progress_page_at_send(
+                        &final_page,
+                        built_at,
+                    )))
+                    .await
+            };
+            match send_all.await {
+                Ok(response) => return Ok(response.into_inner()),
+                Err(e) if is_workflow_task_completion_buffer_lost(&e) => {
+                    let delay = backoff.next().expect("resend backoff is unbounded");
+                    tokio::select! {
+                        _ = shutdown_token.cancelled() => return Err(progress_not_committed(e)),
+                        _ = sleep(delay) => {}
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     async fn complete_nexus_task(
@@ -2691,6 +2908,456 @@ mod tests {
                 .expect_err("completion over the namespace limit must fail");
             assert!(err.metadata().contains_key(REQUEST_TOO_LARGE_KEY));
             assert!(captured.lock().unwrap().is_empty(), "no pages were sent");
+        }
+
+        /// Progress items whose offsets (in milliseconds) identify their position in the stream.
+        fn progress_items(count: u64, data_size: usize) -> Vec<WorkflowProgressItem> {
+            (0..count)
+                .map(|i| WorkflowProgressItem {
+                    value: Some(if i % 3 == 2 {
+                        workflow_progress_item::Value::Event(HistoryEvent {
+                            event_id: i as i64 + 1,
+                            ..Default::default()
+                        })
+                    } else {
+                        workflow_progress_item::Value::Command(command_with_payload(data_size))
+                    }),
+                    elapsed_since_anchor: Some(Duration::from_millis(i).try_into().unwrap()),
+                    sdk_metadata: None,
+                })
+                .collect()
+        }
+
+        fn progress_request(
+            items: Vec<WorkflowProgressItem>,
+            pending_activities: Vec<PendingActivityHandoff>,
+            elapsed: Duration,
+        ) -> CommitWorkflowProgressRequest {
+            CommitWorkflowProgressRequest {
+                namespace: "namespace".to_string(),
+                activity_task_token: b"activity-token".to_vec(),
+                activity_outcome: Some(
+                    commit_workflow_progress_request::ActivityOutcome::CompletedResult(Payloads {
+                        payloads: vec![Payload {
+                            data: b"result".to_vec(),
+                            ..Default::default()
+                        }],
+                    }),
+                ),
+                identity: "identity".to_string(),
+                resource_id: "workflow:wf-id".to_string(),
+                expected_next_event_id: 7,
+                time_anchor_event_id: 3,
+                activity_completed_offset: Some(Duration::from_millis(1).try_into().unwrap()),
+                items,
+                pending_activities,
+                elapsed_since_anchor_at_send: Some(elapsed.try_into().unwrap()),
+                sdk_metadata: Some(WorkflowTaskCompletedMetadata {
+                    core_used_flags: vec![1],
+                    ..Default::default()
+                }),
+                deployment_options: Some(Default::default()),
+                worker_version_stamp: Some(Default::default()),
+                ..Default::default()
+            }
+        }
+
+        /// Checks that an intermediate progress page carries only the routing fields and items.
+        fn assert_intermediate_progress_page(
+            page: &CommitWorkflowProgressRequest,
+            idx: usize,
+            identity: &str,
+        ) {
+            assert!(page.intermediate_page);
+            assert_eq!(page.page_number as usize, idx);
+            assert_eq!(page.namespace, "namespace");
+            assert_eq!(page.activity_task_token, b"activity-token");
+            assert_eq!(page.identity, identity);
+            assert_eq!(page.resource_id, "workflow:wf-id");
+            assert_eq!(page.expected_next_event_id, 7);
+            assert!(!page.items.is_empty());
+            assert!(page.activity_outcome.is_none());
+            assert_eq!(page.time_anchor_event_id, 0);
+            assert!(page.activity_completed_offset.is_none());
+            assert!(page.pending_activities.is_empty());
+            assert!(page.elapsed_since_anchor_at_send.is_none());
+            assert!(page.sdk_metadata.is_none());
+            assert!(page.deployment_options.is_none());
+            assert!(page.worker_version_stamp.is_none());
+        }
+
+        #[test]
+        fn large_progress_commit_splits_items_across_pages_in_order() {
+            let max = 1024;
+            let items = progress_items(9, 400);
+            let pending_activities = vec![pending(1), pending(4), pending(8)];
+            let elapsed = Duration::from_millis(50);
+            let request = progress_request(items.clone(), pending_activities.clone(), elapsed);
+            assert!(request.encoded_len() > max);
+
+            let ProgressCommitPages::Paginated {
+                intermediate_pages,
+                final_page,
+            } = paginate_progress_commit(request.clone(), max)
+            else {
+                panic!("expected multiple pages");
+            };
+            assert!(
+                intermediate_pages.len() >= 2,
+                "got {} pages",
+                intermediate_pages.len()
+            );
+            let mut joined = vec![];
+            for (idx, page) in intermediate_pages.iter().enumerate() {
+                assert_intermediate_progress_page(page, idx, "identity");
+                assert!(page.encoded_len() <= max, "page {idx} over limit");
+                joined.extend(page.items.iter().cloned());
+            }
+            // The final page carries every non-item field unchanged, with positions left relative
+            // to the full stream.
+            assert!(!final_page.intermediate_page);
+            assert_eq!(final_page.page_number as usize, intermediate_pages.len());
+            joined.extend(final_page.items.iter().cloned());
+            assert_eq!(
+                joined, items,
+                "joining the pages reproduces the stream in order"
+            );
+            assert_eq!(
+                CommitWorkflowProgressRequest {
+                    items: vec![],
+                    page_number: 0,
+                    ..final_page
+                },
+                CommitWorkflowProgressRequest {
+                    items: vec![],
+                    ..request
+                }
+            );
+        }
+
+        #[test]
+        fn progress_commit_within_limit_is_a_single_page() {
+            let request = progress_request(progress_items(3, 16), vec![pending(1)], Duration::ZERO);
+            let ProgressCommitPages::Single(page) = paginate_progress_commit(request.clone(), 4096)
+            else {
+                panic!("expected a single page");
+            };
+            assert_eq!(page, request);
+            assert!(!page.intermediate_page);
+            assert_eq!(page.page_number, 0);
+        }
+
+        #[test]
+        fn single_progress_item_larger_than_a_page_is_not_split() {
+            let max = 1024;
+            let mut items = progress_items(4, 100);
+            items.extend(progress_items(1, 4096));
+            let request = progress_request(items, vec![pending(1)], Duration::ZERO);
+            let ProgressCommitPages::Single(page) = paginate_progress_commit(request.clone(), max)
+            else {
+                panic!("expected a single page");
+            };
+            assert_eq!(page, request);
+        }
+
+        #[test]
+        fn final_progress_page_at_send_only_advances_elapsed() {
+            let page = progress_request(vec![], vec![], Duration::from_secs(1));
+            let built_at = Instant::now()
+                .checked_sub(Duration::from_secs(2))
+                .expect("clock is past two seconds");
+            let sent = final_progress_page_at_send(&page, built_at);
+            let at_send = Duration::try_from(sent.elapsed_since_anchor_at_send.unwrap()).unwrap();
+            assert!(at_send >= Duration::from_secs(3), "got {at_send:?}");
+            assert_eq!(
+                CommitWorkflowProgressRequest {
+                    elapsed_since_anchor_at_send: None,
+                    ..sent
+                },
+                CommitWorkflowProgressRequest {
+                    elapsed_since_anchor_at_send: None,
+                    ..page
+                }
+            );
+        }
+
+        /// How the mock server answers a progress page.
+        #[derive(Clone, Copy)]
+        enum ProgressPageFailure {
+            None,
+            /// Report the buffer lost on the first `n` final pages.
+            BufferLoss(usize),
+            /// Reject the intermediate page with this page number.
+            Intermediate(i32),
+            /// Reject the final page with an error that is not a buffer loss.
+            Final,
+        }
+
+        async fn capturing_progress_client(
+            failure: ProgressPageFailure,
+        ) -> (
+            WorkerClientBag,
+            Arc<Mutex<Vec<CommitWorkflowProgressRequest>>>,
+        ) {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let captured_cb = captured.clone();
+            let final_attempts = Arc::new(Mutex::new(0usize));
+            let service_override = CallbackBasedGrpcService {
+                callback: Arc::new(move |request| {
+                    let captured = captured_cb.clone();
+                    let final_attempts = final_attempts.clone();
+                    Box::pin(async move {
+                        let proto = match request.rpc.as_str() {
+                            "GetSystemInfo" => GetSystemInfoResponse {
+                                capabilities: Some(Capabilities::default()),
+                                ..Default::default()
+                            }
+                            .encode_to_vec(),
+                            "CommitWorkflowProgress" => {
+                                let page = CommitWorkflowProgressRequest::decode(request.proto)
+                                    .expect("progress request is valid");
+                                let intermediate = page.intermediate_page;
+                                let page_number = page.page_number;
+                                captured.lock().unwrap().push(page);
+                                match failure {
+                                    ProgressPageFailure::BufferLoss(losses) if !intermediate => {
+                                        let mut attempts = final_attempts.lock().unwrap();
+                                        *attempts += 1;
+                                        if *attempts <= losses {
+                                            return Err(status_with_detail(
+                                                &WorkflowTaskCompletionBufferLostFailure {},
+                                            ));
+                                        }
+                                    }
+                                    ProgressPageFailure::Intermediate(n)
+                                        if intermediate && page_number == n =>
+                                    {
+                                        return Err(tonic::Status::invalid_argument(
+                                            "intermediate page rejected",
+                                        ));
+                                    }
+                                    ProgressPageFailure::Final if !intermediate => {
+                                        return Err(tonic::Status::invalid_argument(
+                                            "final page rejected",
+                                        ));
+                                    }
+                                    _ => {}
+                                }
+                                let response = if intermediate {
+                                    CommitWorkflowProgressResponse::default()
+                                } else {
+                                    CommitWorkflowProgressResponse {
+                                        activity_tasks: vec![PollActivityTaskQueueResponse {
+                                            activity_id: "adopted".to_string(),
+                                            ..Default::default()
+                                        }],
+                                    }
+                                };
+                                response.encode_to_vec()
+                            }
+                            rpc => panic!("unexpected RPC: {rpc}"),
+                        };
+                        Ok(GrpcSuccessResponse {
+                            headers: Default::default(),
+                            proto,
+                        })
+                    })
+                }),
+            };
+            let connection = Connection::connect(
+                ConnectionOptions::new(url::Url::parse("http://localhost:7233").unwrap())
+                    .service_override(service_override)
+                    .dns_load_balancing(None)
+                    .build(),
+            )
+            .await
+            .unwrap();
+            let client = WorkerClientBag::new(
+                SharedReplaceableClient::new(connection),
+                "namespace".to_string(),
+                WorkerVersioningStrategy::LegacyBuildIdBased {
+                    build_id: "test-build".to_string(),
+                },
+                Uuid::new_v4(),
+            );
+            (client, captured)
+        }
+
+        /// A progress commit of roughly 4 MiB of items, which needs several pages.
+        fn large_progress_commit(
+            pagination_enabled: bool,
+            completion_size_limit: Option<usize>,
+        ) -> WorkflowProgressCommit {
+            WorkflowProgressCommit {
+                request: progress_request(
+                    progress_items(12, 512 * 1024),
+                    vec![pending(1), pending(5), pending(10)],
+                    Duration::from_millis(200),
+                ),
+                pagination_enabled,
+                completion_size_limit,
+            }
+        }
+
+        /// Splits captured progress pages into attempts, each ending with its final page.
+        fn progress_attempts(
+            sent: &[CommitWorkflowProgressRequest],
+        ) -> Vec<Vec<CommitWorkflowProgressRequest>> {
+            let mut attempts = vec![];
+            let mut current = vec![];
+            for page in sent {
+                current.push(page.clone());
+                if !page.intermediate_page {
+                    attempts.push(std::mem::take(&mut current));
+                }
+            }
+            assert!(current.is_empty(), "every attempt ends with its final page");
+            attempts
+        }
+
+        #[tokio::test]
+        async fn progress_commit_is_paginated_and_resent_after_buffer_loss() {
+            let (client, captured) =
+                capturing_progress_client(ProgressPageFailure::BufferLoss(1)).await;
+            let commit = large_progress_commit(true, None);
+            let original = commit.request.clone();
+            let response = client
+                .commit_workflow_progress(commit, CancellationToken::new())
+                .await
+                .expect("progress commit succeeds after the buffer is re-established");
+            assert_eq!(response.activity_tasks.len(), 1);
+
+            let sent = captured.lock().unwrap();
+            let attempts = progress_attempts(&sent);
+            assert_eq!(attempts.len(), 2, "one buffer loss means one resend");
+            let mut final_elapsed = vec![];
+            for attempt in &attempts {
+                assert!(attempt.len() >= 2, "expected multiple pages");
+                let (final_page, intermediate) = attempt.split_last().unwrap();
+                assert!(!final_page.intermediate_page);
+                assert_eq!(final_page.page_number as usize, intermediate.len());
+                assert_eq!(final_page.pending_activities, original.pending_activities);
+                assert_eq!(final_page.activity_outcome, original.activity_outcome);
+                assert_eq!(final_page.time_anchor_event_id, 3);
+                assert_eq!(
+                    final_page.activity_completed_offset,
+                    original.activity_completed_offset
+                );
+                assert_eq!(final_page.sdk_metadata, original.sdk_metadata);
+                assert_eq!(final_page.expected_next_event_id, 7);
+
+                let mut intermediate = intermediate.to_vec();
+                // Intermediate pages are sent concurrently, so restore page order before joining.
+                intermediate.sort_by_key(|page| page.page_number);
+                let mut joined = vec![];
+                for (idx, page) in intermediate.iter().enumerate() {
+                    assert_intermediate_progress_page(page, idx, &WorkerClient::identity(&client));
+                    joined.extend(page.items.iter().cloned());
+                }
+                joined.extend(final_page.items.iter().cloned());
+                assert_eq!(
+                    joined, original.items,
+                    "every attempt resends the full stream from page 0"
+                );
+
+                let at_send =
+                    Duration::try_from(final_page.elapsed_since_anchor_at_send.unwrap()).unwrap();
+                assert!(at_send >= Duration::from_millis(200));
+                final_elapsed.push(at_send);
+            }
+            // The resend reports the later send time.
+            assert!(final_elapsed[1] > final_elapsed[0]);
+        }
+
+        #[tokio::test]
+        async fn failed_intermediate_progress_page_is_definitely_not_committed() {
+            let (client, captured) =
+                capturing_progress_client(ProgressPageFailure::Intermediate(0)).await;
+            let err = client
+                .commit_workflow_progress(
+                    large_progress_commit(true, None),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect_err("a rejected intermediate page fails the commit");
+            assert!(is_progress_definitely_not_committed(&err));
+            assert!(
+                captured
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|page| page.intermediate_page),
+                "the final page is not sent after an intermediate page fails"
+            );
+        }
+
+        #[tokio::test]
+        async fn failed_final_progress_page_is_uncertain() {
+            let (client, captured) = capturing_progress_client(ProgressPageFailure::Final).await;
+            let err = client
+                .commit_workflow_progress(
+                    large_progress_commit(true, None),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect_err("a rejected final page fails the commit");
+            assert!(!is_progress_definitely_not_committed(&err));
+            assert_eq!(
+                captured
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|page| !page.intermediate_page)
+                    .count(),
+                1,
+                "the final page is not retried"
+            );
+        }
+
+        #[tokio::test]
+        async fn progress_commit_over_size_limit_is_not_sent() {
+            // Over the namespace's recombined limit.
+            let (client, captured) = capturing_progress_client(ProgressPageFailure::None).await;
+            let err = client
+                .commit_workflow_progress(
+                    large_progress_commit(true, Some(1024 * 1024)),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect_err("progress over the namespace limit is not sent");
+            assert!(is_progress_definitely_not_committed(&err));
+            // Over the unpaginated request limit when pagination is not allowed.
+            let err = client
+                .commit_workflow_progress(
+                    large_progress_commit(false, None),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect_err("oversized unpaginated progress is not sent");
+            assert!(is_progress_definitely_not_committed(&err));
+            assert!(captured.lock().unwrap().is_empty(), "no pages were sent");
+        }
+
+        #[tokio::test]
+        async fn small_progress_commit_is_sent_as_one_request() {
+            let (client, captured) = capturing_progress_client(ProgressPageFailure::None).await;
+            let request = progress_request(progress_items(3, 16), vec![pending(1)], Duration::ZERO);
+            client
+                .commit_workflow_progress(
+                    WorkflowProgressCommit {
+                        request: request.clone(),
+                        pagination_enabled: true,
+                        completion_size_limit: None,
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            let sent = captured.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(!sent[0].intermediate_page);
+            assert_eq!(sent[0].page_number, 0);
+            assert_eq!(sent[0].items, request.items);
         }
     }
 }

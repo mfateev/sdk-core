@@ -10,6 +10,7 @@ use crate::{
         client::{
             WorkflowTaskCompletion,
             mocks::{DEFAULT_TEST_CAPABILITIES, mock_worker_client_with_capabilities},
+            progress_not_committed,
         },
     },
 };
@@ -277,6 +278,34 @@ async fn bound_heartbeats_are_throttled_and_deliver_cancellation() {
 /// run is evicted before the task is applied.
 #[tokio::test]
 async fn workflow_task_during_rejected_progress_commit_is_not_applied_over_guessed_events() {
+    // A final-page rejection leaves the commit uncertain, so history is checked before falling
+    // back.
+    rejected_progress_commit_evicts_before_buffered_task(
+        || tonic::Status::failed_precondition("workflow has a pending task"),
+        true,
+    )
+    .await;
+}
+
+/// A failed intermediate page of a paginated progress commit means nothing was committed, so the
+/// worker falls back to an ordinary activity completion and replay without checking history.
+#[tokio::test]
+async fn failed_intermediate_progress_page_is_treated_as_not_committed() {
+    rejected_progress_commit_evicts_before_buffered_task(
+        || {
+            progress_not_committed(tonic::Status::invalid_argument(
+                "intermediate page rejected",
+            ))
+        },
+        false,
+    )
+    .await;
+}
+
+async fn rejected_progress_commit_evicts_before_buffered_task(
+    commit_error: fn() -> tonic::Status,
+    uncertain: bool,
+) {
     let mut t = TestHistoryBuilder::default();
     t.add_wfe_started_with_wft_timeout(Duration::from_millis(250));
     t.add_full_wf_task();
@@ -300,6 +329,7 @@ async fn workflow_task_during_rejected_progress_commit_is_not_applied_over_guess
             namespace_info: Some(NamespaceInfo {
                 capabilities: Some(NamespaceCapabilities {
                     workflow_progress_commit: true,
+                    workflow_task_completion_pagination: true,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -308,17 +338,30 @@ async fn workflow_task_during_rejected_progress_commit_is_not_applied_over_guess
         })
     });
     let commit_attempted_cb = commit_attempted.clone();
-    mock.expect_commit_workflow_progress().returning(move |_| {
-        commit_attempted_cb.store(true, Ordering::SeqCst);
-        Err(tonic::Status::failed_precondition(
-            "workflow has a pending task",
-        ))
-    });
+    mock.expect_commit_workflow_progress()
+        .returning(move |commit, _| {
+            assert!(
+                commit.pagination_enabled,
+                "the namespace pagination capability reaches the progress commit"
+            );
+            commit_attempted_cb.store(true, Ordering::SeqCst);
+            Err(commit_error())
+        });
+    // An uncertain outcome is resolved against history first; a definite non-commit is not.
+    let history_lookups = Arc::new(AtomicUsize::new(0));
+    let history_lookups_cb = history_lookups.clone();
     mock.expect_get_workflow_execution_history()
-        .returning(|_, _, _| Err(tonic::Status::unavailable("no history in test")));
+        .returning(move |_, _, _| {
+            history_lookups_cb.fetch_add(1, Ordering::SeqCst);
+            Err(tonic::Status::unavailable("no history in test"))
+        });
     // The held result falls back to an ordinary activity completion.
-    mock.expect_complete_activity_task()
-        .returning(|_, _| Ok(Default::default()));
+    let fallback_reports = Arc::new(AtomicUsize::new(0));
+    let fallback_reports_cb = fallback_reports.clone();
+    mock.expect_complete_activity_task().returning(move |_, _| {
+        fallback_reports_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(Default::default())
+    });
     mock.expect_cancel_activity_task()
         .returning(|_, _| Ok(Default::default()));
     let mut cfg = MockPollCfg::from_resp_batches(
@@ -474,6 +517,15 @@ async fn workflow_task_during_rejected_progress_commit_is_not_applied_over_guess
         "the run is evicted before the buffered task is applied: {next:?}"
     );
     assert_eq!(completions.load(Ordering::SeqCst), 1);
+    assert!(
+        fallback_reports.load(Ordering::SeqCst) >= 1,
+        "the initiating result falls back to an ordinary activity completion"
+    );
+    assert_eq!(
+        history_lookups.load(Ordering::SeqCst) > 0,
+        uncertain,
+        "history is checked only when the commit outcome is uncertain"
+    );
     core.complete_workflow_activation(WorkflowActivationCompletion::empty(run_id))
         .await
         .unwrap();

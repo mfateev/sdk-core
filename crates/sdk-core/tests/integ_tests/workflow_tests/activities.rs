@@ -837,6 +837,262 @@ async fn ordered_workflow_task_completion_is_paginated() {
     );
 }
 
+/// Number of activities scheduled by the progress activation of [PaginatedProgressCommit].
+const PAGINATED_PROGRESS_ACTIVITIES: usize = 26;
+
+#[workflow]
+#[derive(Default)]
+struct PaginatedProgressCommit;
+
+#[workflow_methods]
+impl PaginatedProgressCommit {
+    #[run(name = "paginated_progress_commit")]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<u64> {
+        ctx.execute_activity(
+            HeldPrecommitActivity::held,
+            (),
+            ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30))
+                .try_execute_locally(true)
+                .build(),
+        )
+        .await?;
+        // Processed locally as progress initiated by the held activity's result: these commands
+        // (~10.4 MiB in total) are committed with that result in one progress commit.
+        let input = "a".repeat(PAGINATED_ORDERED_INPUT_BYTES);
+        let futs = (0..PAGINATED_PROGRESS_ACTIVITIES).map(|_| {
+            ctx.execute_activity(
+                GatedSizedActivity::gated_len,
+                input.clone(),
+                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+                    .try_execute_locally(true)
+                    .build(),
+            )
+        });
+        let mut total = 0;
+        for result in temporalio_sdk::workflows::join_all(futs).await {
+            total += result?;
+        }
+        Ok(total)
+    }
+}
+
+/// A progress commit too large for one gRPC request is split into pages that the server joins
+/// before committing. The held activity's result is processed locally as progress, and the
+/// workflow's reaction schedules enough large-input activities that the progress commit spans
+/// several pages, with pending activity handoffs on the final page. The commit must land without a
+/// new Workflow Task, every activity must run exactly once and the workflow must finish.
+///
+/// Needs a server that accepts paginated progress commits on a progress-enabled namespace, with
+/// `history.enableWorkflowTaskCompletionPagination` and a raised `system.transactionSizeLimit`, so
+/// it runs only when `TEMPORAL_PROGRESS_PAGINATION_SERVER` is set.
+#[tokio::test]
+async fn progress_commit_is_paginated() {
+    if env::var("TEMPORAL_PROGRESS_PAGINATION_SERVER").is_err() {
+        return;
+    }
+    let wf_name = "paginated_progress_commit";
+    let mut starter = CoreWfStarter::new(wf_name);
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(10));
+    let deployment_name = format!("deployment-{}", starter.get_task_queue());
+    let version = WorkerDeploymentVersion::builder()
+        .deployment_name(deployment_name.clone())
+        .build_id("progress-pagination-test".to_owned())
+        .build();
+    starter.sdk_config.deployment_options = WorkerDeploymentOptions::new(version)
+        .use_worker_versioning(true)
+        .default_versioning_behavior(VersioningBehavior::Pinned)
+        .build();
+    let started = Arc::new(Notify::new());
+    let release_held = Arc::new(Notify::new());
+    let held_executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    starter
+        .sdk_config
+        .register_activities(HeldPrecommitActivity {
+            started: started.clone(),
+            release: release_held.clone(),
+            executions: held_executions.clone(),
+        })
+        .register_activities(GatedSizedActivity {
+            release: release.clone(),
+            executions: executions.clone(),
+        })
+        .register_workflow::<PaginatedProgressCommit>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    let client = starter.get_core_client().await;
+    let shutdown = worker.inner_mut().shutdown_handle();
+    let driver = async {
+        let deployment = eventually(
+            async || {
+                client
+                    .connection()
+                    .clone()
+                    .describe_worker_deployment(
+                        DescribeWorkerDeploymentRequest {
+                            namespace: client.namespace(),
+                            deployment_name: deployment_name.clone(),
+                        }
+                        .into_request(),
+                    )
+                    .await
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        #[allow(deprecated)]
+        client
+            .connection()
+            .clone()
+            .set_worker_deployment_current_version(
+                SetWorkerDeploymentCurrentVersionRequest {
+                    namespace: client.namespace(),
+                    deployment_name: deployment_name.clone(),
+                    version: format!("{deployment_name}.progress-pagination-test"),
+                    conflict_token: deployment.conflict_token,
+                    ..Default::default()
+                }
+                .into_request(),
+            )
+            .await
+            .unwrap();
+        client
+            .start_workflow(
+                UntypedWorkflow::new(wf_name),
+                RawValue::new(vec![]),
+                starter.workflow_options.clone(),
+            )
+            .await
+            .unwrap();
+        let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .expect("the progress-initiating activity did not start");
+        eventually(
+            || async {
+                let events = handle
+                    .fetch_history(Default::default())
+                    .into_events()
+                    .await?;
+                events
+                    .iter()
+                    .any(|event| event.event_type() == EventType::WorkflowTaskCompleted)
+                    .then_some(())
+                    .ok_or_else(|| anyhow!("initial Workflow Task has not completed"))
+            },
+            Duration::from_secs(15),
+        )
+        .await
+        .unwrap();
+        release_held.notify_one();
+        // The large activities stay running until their scheduling progress is committed, so
+        // they are handed off as pending activities on the final page.
+        eventually(
+            || async {
+                let events = handle
+                    .fetch_history(Default::default())
+                    .into_events()
+                    .await?;
+                let scheduled = events
+                    .iter()
+                    .filter(|event| event.event_type() == EventType::ActivityTaskScheduled)
+                    .count();
+                (scheduled > PAGINATED_PROGRESS_ACTIVITIES)
+                    .then_some(())
+                    .ok_or_else(|| anyhow!("the paginated progress has not been committed"))
+            },
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        release.add_permits(PAGINATED_PROGRESS_ACTIVITIES);
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            starter.wait_for_default_wf_finish(),
+        )
+        .await
+        .expect("paginated progress workflow did not finish")
+        .unwrap();
+        shutdown();
+        result
+    };
+    let (wf_result, result) = tokio::time::timeout(Duration::from_secs(90), async {
+        join!(driver, worker.inner_mut().run())
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+
+    let history = starter.get_history().await;
+    let events = &history.events;
+    let types: Vec<_> = events.iter().map(|event| event.event_type()).collect();
+    assert!(
+        !types.contains(&EventType::WorkflowTaskFailed),
+        "no Workflow Task may fail: {types:?}"
+    );
+    // The held activity's completion is the first, since the large activities are released only
+    // after the progress commit.
+    let held_completed = types
+        .iter()
+        .position(|event| *event == EventType::ActivityTaskCompleted)
+        .expect("the held activity completed");
+    assert_eq!(
+        types[..held_completed]
+            .iter()
+            .filter(|event| **event == EventType::WorkflowTaskCompleted)
+            .count(),
+        1,
+        "only the initial Workflow Task precedes the held activity's result: {types:?}"
+    );
+    let progress_end = types
+        .iter()
+        .rposition(|event| *event == EventType::ActivityTaskScheduled)
+        .expect("the progress scheduled activities");
+    assert!(
+        !types[held_completed..=progress_end]
+            .iter()
+            .any(|event| matches!(
+                event,
+                EventType::WorkflowTaskScheduled
+                    | EventType::WorkflowTaskStarted
+                    | EventType::WorkflowTaskCompleted
+            )),
+        "the progress was committed without a new Workflow Task: {types:?}"
+    );
+    let scheduled: Vec<_> = events[held_completed..=progress_end]
+        .iter()
+        .filter(|event| event.event_type() == EventType::ActivityTaskScheduled)
+        .collect();
+    assert_eq!(scheduled.len(), PAGINATED_PROGRESS_ACTIVITIES);
+    let scheduled_bytes: usize = scheduled.iter().map(|event| event.encoded_len()).sum();
+    assert!(
+        scheduled_bytes > 2 * 4 * 1024 * 1024,
+        "the progress commit ({scheduled_bytes} bytes) must span several pages"
+    );
+    let count = |event_type| types.iter().filter(|event| **event == event_type).count();
+    let total_activities = PAGINATED_PROGRESS_ACTIVITIES + 1;
+    assert_eq!(count(EventType::ActivityTaskScheduled), total_activities);
+    assert_eq!(count(EventType::ActivityTaskStarted), total_activities);
+    assert_eq!(count(EventType::ActivityTaskCompleted), total_activities);
+    assert_eq!(count(EventType::WorkflowExecutionCompleted), 1);
+    // A running attempt handed off by position is adopted, not dispatched again, so a misplaced
+    // scheduled_command_position would show up as an extra execution.
+    assert_eq!(held_executions.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        executions.load(Ordering::SeqCst),
+        PAGINATED_PROGRESS_ACTIVITIES
+    );
+    assert_eq!(
+        wf_result.payloads[0].data,
+        (PAGINATED_PROGRESS_ACTIVITIES * PAGINATED_ORDERED_INPUT_BYTES)
+            .to_string()
+            .into_bytes()
+    );
+}
+
 struct FailFirstPrecommitActivity {
     executions: Arc<std::sync::atomic::AtomicUsize>,
 }

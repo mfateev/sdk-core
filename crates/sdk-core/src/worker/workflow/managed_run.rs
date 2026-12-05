@@ -889,7 +889,9 @@ impl ManagedRun {
             sdk_metadata: progress.initiating_metadata.clone(),
             ..Default::default()
         };
-        if request.items.len() > 1024 || prost::Message::encoded_len(&request) > 4 << 20 {
+        // The encoded size is checked when sending: it depends on whether the namespace allows
+        // paginating the commit, and an oversized commit falls back without being sent.
+        if request.items.len() > 1024 {
             return self.progress_fallback(resp_chan, "Progress request exceeds server limit");
         }
         self.local_timers.clear();

@@ -32,7 +32,8 @@ use crate::{
         activities::{ActivitiesFromWFTsHandle, LocalActivityManager},
         client::{
             LegacyQueryResult, REQUEST_TOO_LARGE_KEY, TaskInfo, WorkerClient,
-            WorkflowTaskCompletion, payload_limit_violation_from,
+            WorkflowProgressCommit, WorkflowTaskCompletion, is_progress_definitely_not_committed,
+            payload_limit_violation_from,
         },
         workflow::{
             history_update::HistoryPaginator,
@@ -808,20 +809,38 @@ impl Workflows {
                     .unwrap_or_default();
                 let result = self
                     .client
-                    .commit_workflow_progress(request.as_ref().clone())
+                    .commit_workflow_progress(
+                        WorkflowProgressCommit {
+                            request: request.as_ref().clone(),
+                            pagination_enabled: self
+                                .namespace_capabilities
+                                .workflow_task_completion_pagination(),
+                            completion_size_limit: self
+                                .namespace_capabilities
+                                .workflow_task_completion_size_limit(),
+                        },
+                        self.shutdown_token.clone(),
+                    )
                     .await;
                 let progress_result = match result {
                     Ok(response) => (true, response.activity_tasks),
                     Err(error) => {
-                        tracing::warn!(?error, run_id, "Progress commit was not confirmed");
-                        let committed_in_history = self
-                            .progress_committed_in_history(
+                        // Only a final page's failure can leave the commit uncertain; a request
+                        // rejected before sending, a failed intermediate page or a lost page buffer
+                        // committed nothing, so the history check is skipped.
+                        let committed_in_history = if is_progress_definitely_not_committed(&error) {
+                            tracing::warn!(?error, run_id, "Progress commit was not committed");
+                            Some(false)
+                        } else {
+                            tracing::warn!(?error, run_id, "Progress commit was not confirmed");
+                            self.progress_committed_in_history(
                                 workflow_id,
                                 run_id,
                                 &activity_id,
                                 &request,
                             )
-                            .await;
+                            .await
+                        };
                         if committed_in_history != Some(true) {
                             let fallback = TaskInfo {
                                 task_token: activity_token,

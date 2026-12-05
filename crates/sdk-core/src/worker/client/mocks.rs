@@ -108,7 +108,8 @@ mockall::mock! {
 
         fn commit_workflow_progress<'a, 'b>(
             &self,
-            request: CommitWorkflowProgressRequest,
+            commit: WorkflowProgressCommit,
+            shutdown_token: CancellationToken,
         ) -> impl Future<Output = Result<CommitWorkflowProgressResponse>> + Send + 'b
             where 'a: 'b, Self: 'b;
 

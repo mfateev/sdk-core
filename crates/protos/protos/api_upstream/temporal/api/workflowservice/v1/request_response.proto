@@ -592,6 +592,27 @@ message CommitWorkflowProgressRequest {
     temporal.api.deployment.v1.WorkerDeploymentOptions deployment_options = 13;
     // Legacy worker version stamp used by the reporting worker.
     temporal.api.common.v1.WorkerVersionStamp worker_version_stamp = 14;
+    // 0-indexed page number when the progress commit is split across multiple
+    // requests ("pages"). 0 for single-page requests. May only be set to a
+    // non-zero value when the namespace capability
+    // workflow_task_completion_pagination is true.
+    //
+    // Intermediate pages carry only namespace, activity_task_token, identity,
+    // resource_id, expected_next_event_id and items, in order. The final page
+    // carries the remaining items and every other field. The server buffers
+    // intermediate pages for the initiating activity attempt and
+    // expected_next_event_id, joins them in front of the final page's items,
+    // and commits the joined batch atomically; nothing is committed before the
+    // final page. scheduled_command_position in pending_activities refers to
+    // the joined stream. A single item cannot be split across pages. If the
+    // buffer is lost, the server returns WorkflowTaskCompletionBufferLostFailure
+    // and the worker resends from page 0.
+    int32 page_number = 15;
+    // True for non-final pages of a paginated progress commit. The final
+    // page's page_number tells the server how many intermediate pages
+    // (0..page_number-1) preceded it. The server answers an intermediate page
+    // with an empty response.
+    bool intermediate_page = 16;
 }
 
 // One command or locally produced result in a progress commit.
