@@ -11,7 +11,10 @@ use crate::{
     },
 };
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use temporalio_common::protos::{
@@ -193,6 +196,63 @@ async fn handoff_reports_last_heartbeat_offset() {
     core.complete_activity_task(ActivityTaskCompletion {
         task_token: local_token,
         result: Some(ActivityExecutionResult::ok("done".into())),
+    })
+    .await
+    .unwrap();
+    core.drain_pollers_and_shutdown().await;
+}
+#[tokio::test]
+async fn bound_heartbeats_are_throttled_and_deliver_cancellation() {
+    let heartbeats = Arc::new(AtomicUsize::new(0));
+    let heartbeats_cb = heartbeats.clone();
+    let mut mock = mock_worker_client_with_capabilities(local_execution_capabilities());
+    mock.expect_record_activity_heartbeat()
+        .returning(move |task, _| {
+            assert_eq!(
+                task.task_token,
+                crate::TaskToken::from(SERVER_TOKEN.to_vec())
+            );
+            heartbeats_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(RecordActivityTaskHeartbeatResponse {
+                cancel_requested: true,
+                ..Default::default()
+            })
+        });
+    mock.expect_cancel_activity_task()
+        .returning(|_, _| Ok(Default::default()));
+    let (core, captured) = precommit_worker(mock);
+    let local_token = start_precommit_activity(&core).await;
+    wait_for_handoff(&core, &captured).await;
+    assert_eq!(heartbeats.load(Ordering::SeqCst), 0);
+
+    // Rapid heartbeats after handoff are throttled under the server token.
+    for i in 0..5 {
+        core.record_activity_heartbeat(ActivityHeartbeat {
+            task_token: local_token.clone(),
+            details: vec![format!("hb-{i}").into()],
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        heartbeats.load(Ordering::SeqCst),
+        1,
+        "only the first heartbeat is sent within the throttle interval"
+    );
+    // The server's cancel_requested becomes a cancellation delivered to lang for the token lang
+    // knows.
+    let cancel = tokio::time::timeout(Duration::from_secs(3), core.poll_activity_task())
+        .await
+        .expect("cancellation from heartbeat response is delivered")
+        .unwrap();
+    assert_eq!(cancel.task_token, local_token);
+    assert!(
+        matches!(cancel.variant, Some(activity_task::Variant::Cancel(_))),
+        "{cancel:?}"
+    );
+
+    core.complete_activity_task(ActivityTaskCompletion {
+        task_token: local_token,
+        result: Some(ActivityExecutionResult::cancel_from_details(None)),
     })
     .await
     .unwrap();
