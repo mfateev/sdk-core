@@ -23,6 +23,7 @@ mod rejected_update_persistence;
 mod replay;
 mod resets;
 mod signals;
+mod speculative_benchmark;
 mod stickyness;
 mod timers;
 mod upsert_search_attrs;
