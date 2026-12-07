@@ -434,7 +434,7 @@ impl WFStream {
         let progress_committed = report
             .progress_result
             .as_ref()
-            .is_some_and(|(committed, _)| *committed);
+            .is_some_and(|(committed, _, _)| *committed);
         let wft_from_complete = report.wft_from_complete;
         if let Some(WFTWithPaginator { wft, .. }) = &wft_from_complete {
             debug!(run_id=%wft.execution.run_id, "New WFT from completion");
@@ -509,12 +509,12 @@ impl WFStream {
             }
         }
 
-        if let Some((committed, tasks)) = report.progress_result
+        if let Some((committed, tasks, reserved_act_permits)) = report.progress_result
             && let Some(run) = self.runs.get_mut(run_id)
         {
             let progress_act = run.progress_reported(committed);
             if committed {
-                run.bind_progress_activities(tasks);
+                run.bind_progress_activities(tasks, reserved_act_permits);
             }
             if res.is_none() {
                 res = progress_act;

@@ -55,7 +55,7 @@ use itertools::Itertools;
 use prost_types::TimestampError;
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Debug,
     future::Future,
     ops::DerefMut,
@@ -741,7 +741,11 @@ impl Workflows {
         completion_outcome: ActivationCompleteResult,
     ) -> (
         WFTReportStatus,
-        Option<(bool, Vec<PollActivityTaskQueueResponse>)>,
+        Option<(
+            bool,
+            Vec<PollActivityTaskQueueResponse>,
+            Vec<TrackedOwnedMeteredSemPermit<ActivitySlotKind>>,
+        )>,
     ) {
         let completion_time = Instant::now();
 
@@ -761,7 +765,29 @@ impl Workflows {
                     .await,
                 None,
             ),
-            ActivationCompleteOutcome::ReportProgress(request, activity_id) => {
+            ActivationCompleteOutcome::ReportProgress(mut request, activity_id) => {
+                let pending_positions: HashSet<i64> = request
+                    .pending_activities
+                    .iter()
+                    .map(|pending| pending.scheduled_command_position)
+                    .collect();
+                let mut positions = Vec::new();
+                let mut commands = Vec::new();
+                for (index, item) in request.items.iter().enumerate() {
+                    if pending_positions.contains(&((index + 1) as i64)) {
+                        continue;
+                    }
+                    if let Some(workflow_progress_item::Value::Command(command)) = &item.value {
+                        positions.push(index);
+                        commands.push(command.clone());
+                    }
+                }
+                let reserved_act_permits =
+                    self.reserve_activity_slots_for_outgoing_commands(&mut commands);
+                for (index, command) in positions.into_iter().zip(commands) {
+                    request.items[index].value =
+                        Some(workflow_progress_item::Value::Command(command));
+                }
                 let activity_token = TaskToken::from(request.activity_task_token.clone());
                 let completed_result = match request.activity_outcome.as_ref() {
                     Some(temporalio_common::protos::temporal::api::workflowservice::v1::commit_workflow_progress_request::ActivityOutcome::CompletedResult(result)) => result.clone(),
@@ -776,7 +802,7 @@ impl Workflows {
                     .commit_workflow_progress(request.as_ref().clone())
                     .await;
                 let progress_result = match result {
-                    Ok(response) => (true, response.activity_tasks),
+                    Ok(response) => (true, response.activity_tasks, reserved_act_permits),
                     Err(error) => {
                         tracing::warn!(?error, run_id, "Progress commit was not confirmed");
                         let committed_in_history = self
@@ -807,7 +833,7 @@ impl Workflows {
                                         | PrecommitActivityPhase::IdleRetry
                                 )
                         });
-                        (false, vec![])
+                        (false, vec![], reserved_act_permits)
                     }
                 };
                 (WFTReportStatus::NotReported, Some(progress_result))
@@ -822,7 +848,7 @@ impl Workflows {
                             PrecommitActivityPhase::Flushing | PrecommitActivityPhase::IdleRetry
                         )
                 });
-                (WFTReportStatus::NotReported, Some((false, vec![])))
+                (WFTReportStatus::NotReported, Some((false, vec![], vec![])))
             }
             ActivationCompleteOutcome::DoNothing => (WFTReportStatus::NotReported, None),
         }
@@ -1938,7 +1964,11 @@ struct LocalTimerFlushMsg {
 struct PostActivationMsg {
     run_id: String,
     wft_report_status: WFTReportStatus,
-    progress_result: Option<(bool, Vec<PollActivityTaskQueueResponse>)>,
+    progress_result: Option<(
+        bool,
+        Vec<PollActivityTaskQueueResponse>,
+        Vec<TrackedOwnedMeteredSemPermit<ActivitySlotKind>>,
+    )>,
     wft_from_complete: Option<WFTWithPaginator>,
     is_autocomplete: bool,
     task_storage_metrics: TaskStorageMetrics,

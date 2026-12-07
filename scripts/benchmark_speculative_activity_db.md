@@ -19,18 +19,18 @@ The runner executes the same workload with `speculative_workflow_task_on_activit
 
 ## Hundred-activity result (December 7, 2026)
 
-Modified Temporal server with in-memory SQLite; 100 workflows per mode, 100 activities per workflow, eight concurrent workflows. Both history assertions passed.
+Modified Temporal server with eager progress dispatch, in-memory SQLite, 100 workflows per mode, 100 activities per workflow, eight concurrent workflows. Both history assertions passed.
 
 | Server persistence metric | Option off | Option on | Change |
 | --- | ---: | ---: | ---: |
-| `UpdateWorkflowExecution` | 30,246 | 20,148 | −33.4% |
-| `UpdateWorkflowExecution` per workflow | 302.46 | 201.48 | −33.4% |
-| `ReadHistoryBranch` | 10,222 | 221 | −97.8% |
-| `CreateTasks` | 3,031 | 4,989 | +64.6% |
-| `persistence_requests` | 46,527 | 28,488 | −38.8% |
-| `visibility_persistence_requests` | 319 | 322 | +0.9% |
+| `UpdateWorkflowExecution` | 30,246 | 10,247 | −66.1% |
+| `UpdateWorkflowExecution` per workflow | 302.46 | 102.47 | −66.1% |
+| `ReadHistoryBranch` | 10,222 | 222 | −97.8% |
+| `CreateTasks` | 2,551 | 68 | −97.3% |
+| `persistence_requests` | 46,089 | 11,356 | −75.4% |
+| `visibility_persistence_requests` | 319 | 323 | +1.3% |
 
-The speculative path used about 101 fewer execution updates per workflow. Activity-start writes are common to both modes, so the totals are not a direct per-transition count. The off run took 66.61 seconds; the on run took 78.84 seconds. This single local run shows lower persistence call counts but higher elapsed time. The counters include background server work and count API calls, not SQL statements or bytes written.
+The speculative path used about 200 fewer execution updates per workflow. The off run took 66.04 seconds; the on run took 7.73 seconds. The previous progress path forced ordinary dispatch for each follow-up activity and measured 201.48 updates per workflow and 78.84 seconds in the speculative mode. This single local run includes background server work; the counters count persistence API calls, not SQL statements or bytes written.
 
 ## Prior ten-activity result (December 7, 2026)
 

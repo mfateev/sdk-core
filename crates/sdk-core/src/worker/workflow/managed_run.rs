@@ -1,12 +1,12 @@
 use crate::{
     MetricsContext, WorkerConfig,
-    abstractions::dbg_panic,
+    abstractions::{TrackedOwnedMeteredSemPermit, dbg_panic},
     internal_flags::CoreInternalFlags,
     pollers::TrackedPermittedTqResp,
     protosext::{WorkflowActivationExt, protocol_messages::IncomingProtocolMessage},
     retry_logic::ValidatedRetryPolicy,
     worker::{
-        LEGACY_QUERY_ID, LocalActRequest, WorkflowErrorType,
+        ActivitySlotKind, LEGACY_QUERY_ID, LocalActRequest, WorkflowErrorType,
         workflow::{
             ActivationAction, ActivationCompleteOutcome, ActivationCompleteResult,
             ActivationOrAuto, BufferedTasks, EvictionRequestResult, FailedActivationWFTReport,
@@ -2107,9 +2107,14 @@ impl ManagedRun {
         }
     }
 
-    pub(super) fn bind_progress_activities(&mut self, tasks: Vec<PollActivityTaskQueueResponse>) {
+    pub(super) fn bind_progress_activities(
+        &mut self,
+        tasks: Vec<PollActivityTaskQueueResponse>,
+        reserved_act_permits: Vec<TrackedOwnedMeteredSemPermit<ActivitySlotKind>>,
+    ) {
         let run_id = self.run_id().to_owned();
         let mut routes = self.precommit_activities.lock();
+        let mut eager_activities = Vec::new();
         for activity in tasks {
             if let Some(route) = routes.values_mut().find(|route| {
                 route.run_id == run_id
@@ -2119,6 +2124,8 @@ impl ManagedRun {
                 let token = TaskToken::from(activity.task_token);
                 route.phase = super::PrecommitActivityPhase::Bound(token.clone());
                 route.token_binding.send_replace(Some(token));
+            } else {
+                eager_activities.push(activity);
             }
         }
         routes.retain(|_, route| {
@@ -2129,6 +2136,20 @@ impl ManagedRun {
                         | super::PrecommitActivityPhase::IdleRetry
                 )
         });
+        drop(routes);
+        if eager_activities.len() > reserved_act_permits.len() {
+            tracing::error!(
+                "Server returned more eager activities from progress commit than reserved slots"
+            );
+        }
+        if let Some(handle) = self.activity_tasks_handle.as_ref() {
+            handle.add_tasks(
+                reserved_act_permits
+                    .into_iter()
+                    .zip(eager_activities)
+                    .map(|(permit, resp)| TrackedPermittedTqResp { permit, resp }),
+            );
+        }
     }
 
     pub(super) fn local_timer_flush(&mut self, flush: LocalTimerFlushMsg) -> RunUpdateAct {

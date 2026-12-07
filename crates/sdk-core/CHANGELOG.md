@@ -41,6 +41,7 @@ relevant information.
 * Opted-in ordinary activities can run before Workflow Task completion with ordered command and event reporting. Core retries within the Workflow Task budget and hands unfinished attempts to the server.
 
 ### Fixed
+* Speculative activity progress now eagerly starts eligible follow-up activities returned by the server, avoiding a separate activity dispatch and persistence update per transition.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 * A cancellation request for an already terminated Child Workflow no longer fails the parent Workflow Task.
