@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare server persistence calls for ten-activity workflows.
+"""Compare server persistence calls for hundred-activity workflows.
 
 Start the modified Temporal server with Prometheus metrics, then run this script.
 It runs the same number of workflows with the speculative worker option off and on.
@@ -76,7 +76,7 @@ def run_mode(mode, workflows, concurrency, server, metrics, settle):
             "-s",
             "external",
             "--",
-            "ten_activity_db_load_benchmark",
+            "hundred_activity_db_load_benchmark",
             "--nocapture",
         ],
         cwd=Path(__file__).resolve().parents[1],

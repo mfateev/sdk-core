@@ -44,13 +44,13 @@ impl BenchmarkActivity {
 
 #[workflow]
 #[derive(Default)]
-struct TenActivityWorkflow;
+struct HundredActivityWorkflow;
 
 #[workflow_methods]
-impl TenActivityWorkflow {
-    #[run(name = "ten_activity_db_benchmark")]
+impl HundredActivityWorkflow {
+    #[run(name = "hundred_activity_db_benchmark")]
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
-        for _ in 0..10 {
+        for _ in 0..100 {
             ctx.execute_activity(
                 BenchmarkActivity::run,
                 (),
@@ -63,7 +63,7 @@ impl TenActivityWorkflow {
 }
 
 #[tokio::test]
-async fn ten_activity_db_load_benchmark() {
+async fn hundred_activity_db_load_benchmark() {
     let Ok(workflow_count) = env::var("TEMPORAL_PROGRESS_BENCHMARK_WORKFLOWS") else {
         return;
     };
@@ -82,7 +82,7 @@ async fn ten_activity_db_load_benchmark() {
         _ => panic!("TEMPORAL_PROGRESS_BENCHMARK_SPECULATIVE must be true or false"),
     };
 
-    let mut starter = CoreWfStarter::new("ten_activity_db_benchmark");
+    let mut starter = CoreWfStarter::new("hundred_activity_db_benchmark");
     starter.workflow_options.task_timeout = Some(Duration::from_secs(1));
     starter.workflow_options.execution_timeout = Some(Duration::from_secs(180));
     let deployment_name = format!("deployment-{}", starter.get_task_queue());
@@ -103,7 +103,7 @@ async fn ten_activity_db_load_benchmark() {
         .register_activities(BenchmarkActivity {
             completed: completed.clone(),
         })
-        .register_workflow::<TenActivityWorkflow>()
+        .register_workflow::<HundredActivityWorkflow>()
         .unwrap();
     let mut worker = starter.worker().await;
     println!(
@@ -163,7 +163,7 @@ async fn ten_activity_db_load_benchmark() {
                 options.workflow_id = workflow_id.clone();
                 client
                     .start_workflow(
-                        UntypedWorkflow::new("ten_activity_db_benchmark"),
+                        UntypedWorkflow::new("hundred_activity_db_benchmark"),
                         RawValue::new(vec![]),
                         options,
                     )
@@ -175,7 +175,7 @@ async fn ten_activity_db_load_benchmark() {
                 sample_id = workflow_ids.first().cloned();
             }
             tokio::time::timeout(
-                Duration::from_secs(30),
+                Duration::from_secs(60),
                 join_all(workflow_ids.into_iter().map(|workflow_id| {
                     let client = client.clone();
                     async move {
@@ -204,7 +204,7 @@ async fn ten_activity_db_load_benchmark() {
             if speculative {
                 workflow_tasks == 1
             } else {
-                workflow_tasks == 11
+                workflow_tasks == 101
             },
             "unexpected Workflow Task count for speculative={speculative}: {workflow_tasks}"
         );
@@ -217,12 +217,12 @@ async fn ten_activity_db_load_benchmark() {
     .await
     .expect("benchmark did not finish");
     worker_result.unwrap();
-    assert_eq!(completed.load(Ordering::Relaxed), workflow_count * 10);
+    assert_eq!(completed.load(Ordering::Relaxed), workflow_count * 100);
     println!(
         "benchmark mode={} workflows={} activities={} elapsed_seconds={:.3}",
         if speculative { "on" } else { "off" },
         workflow_count,
-        workflow_count * 10,
+        workflow_count * 100,
         started_at.elapsed().as_secs_f64()
     );
 }
