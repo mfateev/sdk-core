@@ -146,6 +146,12 @@ def main():
         right = sum(value for (name, _), value in on.items() if name == metric)
         change = f"{(right / left - 1) * 100:+.1f}%" if left else "n/a"
         print(f"{metric:46} {left:10.0f} {right:10.0f} {change:>10}")
+    update_key = ("persistence_requests", "UpdateWorkflowExecution")
+    print(
+        f"UpdateWorkflowExecution per completed workflow: "
+        f"{off.get(update_key, 0) / args.workflows:.2f} off, "
+        f"{on.get(update_key, 0) / args.workflows:.2f} on"
+    )
     print(f"Per completed workflow: {sum(off.values()) / args.workflows:.1f} off, "
           f"{sum(on.values()) / args.workflows:.1f} on")
 

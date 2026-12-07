@@ -1,6 +1,6 @@
 # Ten activity persistence benchmark
 
-This benchmark runs many workflows, each with ten sequential ordinary activities. The first activity takes 900 ms, longer than the worker's 800 ms local flush budget for its one-second Workflow Task timeout. This forces activity handoff. The other nine activities finish immediately and execute within the next local processing window. Each activity has a 30-second start-to-close timeout, leaving more than Core's default five-second flush margin plus five-second local progress window. The benchmark uses a pinned worker deployment because the event-driven history format requires one.
+This benchmark runs many workflows, each with ten sequential ordinary activities. Activities start through the server in both modes; the workflow does not set `try_execute_locally`. With speculative execution enabled, Core processes each server-known activity completion in the cached workflow and commits its result with the next command. With it disabled, each result causes another server Workflow Task. Each activity has a 30-second start-to-close timeout. The benchmark uses a pinned worker deployment because the event-driven history format requires one.
 
 Run the modified Temporal server with Prometheus metrics at `127.0.0.1:8000` and enable the namespace dynamic config setting:
 
@@ -15,20 +15,18 @@ For the local SQLite server, start `./temporal-server --config-file config/devel
 python3 scripts/benchmark_speculative_activity_db.py --workflows 100
 ```
 
-The runner executes the same workload with `speculative_workflow_task_on_activity_completion` off and on. It starts eight workflows at a time by default; `--concurrency` changes that limit. It samples the server's `persistence_requests` and `visibility_persistence_requests` counters before and after each run, then reports total calls, calls per workflow, and the largest operation-level differences. These counters count persistence API calls across server services; they are a database-load proxy, not a count of SQL statements or bytes written. Background server work is included in each sample. The test checks that a sample workflow uses two Workflow Tasks with the option off and one with it on, so an unenabled speculative path cannot silently produce a comparison.
-
-A chain of ten slow activities that each cross the flush window currently fails in the SDK's event-driven Workflow Task boundary confirmation after the first handoff. This benchmark measures one speculative handoff followed by nine local activities; it does not measure ten separate progress commits per workflow.
+The runner executes the same workload with `speculative_workflow_task_on_activity_completion` off and on. It starts eight workflows at a time by default; `--concurrency` changes that limit. It samples the server's `persistence_requests` and `visibility_persistence_requests` counters before and after each run, then reports total calls, calls per workflow, and the largest operation-level differences. These counters count persistence API calls across server services; they are a database-load proxy, not a count of SQL statements or bytes written. Background server work is included in each sample. The test checks that a sample workflow uses eleven Workflow Tasks with the option off and one with it on, so an unenabled speculative path cannot silently produce a comparison.
 
 ## Local result (December 7, 2026)
 
-Modified Temporal server with in-memory SQLite; 100 workflows per mode, ten activities per workflow, eight concurrent workflows. The benchmark's history assertion passed in both modes.
+Modified Temporal server with in-memory SQLite; 100 workflows per mode, ten activities per workflow, eight concurrent workflows. Both history assertions passed.
 
 | Server persistence metric | Option off | Option on | Change |
 | --- | ---: | ---: | ---: |
-| `persistence_requests` | 2,099 | 1,772 | −15.6% |
-| `visibility_persistence_requests` | 321 | 317 | −1.2% |
-| Combined calls per workflow | 24.20 | 20.89 | −13.7% |
-| `UpdateWorkflowExecution` | 545 | 341 | −37.4% |
-| `ReadHistoryBranch` | 318 | 218 | −31.4% |
+| `UpdateWorkflowExecution` | 3,245 | 2,146 | −33.9% |
+| `UpdateWorkflowExecution` per workflow | 32.45 | 21.46 | −33.9% |
+| `ReadHistoryBranch` | 1,218 | 219 | −82.0% |
+| `persistence_requests` | 5,640 | 3,687 | −34.6% |
+| `visibility_persistence_requests` | 322 | 320 | −0.6% |
 
-Elapsed workload time was 14.10 seconds with the option off and 12.85 seconds with it on. This is one local run, with background persistence calls included; repeat the benchmark for a performance claim beyond this environment.
+The aggregate `UpdateWorkflowExecution` counter includes activity-start writes common to both modes. The difference is about eleven updates per workflow, consistent with a single progress commit replacing the ordinary activity-result and Workflow Task completion path at each result. This is an aggregate server metric rather than an exact trace of individual transitions. Elapsed workload time was 8.37 seconds off and 9.06 seconds on; this run measures DB calls, not latency improvement.

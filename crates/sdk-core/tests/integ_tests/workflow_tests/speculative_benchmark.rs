@@ -36,15 +36,7 @@ struct BenchmarkActivity {
 #[activities]
 impl BenchmarkActivity {
     #[activity]
-    async fn slow(self: Arc<Self>, _ctx: ActivityContext) -> Result<(), ActivityError> {
-        // The first activity must outlive the local Workflow Task budget to exercise handoff.
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        self.completed.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    #[activity]
-    async fn fast(self: Arc<Self>, _ctx: ActivityContext) -> Result<(), ActivityError> {
+    async fn run(self: Arc<Self>, _ctx: ActivityContext) -> Result<(), ActivityError> {
         self.completed.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -58,21 +50,11 @@ struct TenActivityWorkflow;
 impl TenActivityWorkflow {
     #[run(name = "ten_activity_db_benchmark")]
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
-        ctx.execute_activity(
-            BenchmarkActivity::slow,
-            (),
-            ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30))
-                .try_execute_locally(true)
-                .build(),
-        )
-        .await?;
-        for _ in 1..10 {
+        for _ in 0..10 {
             ctx.execute_activity(
-                BenchmarkActivity::fast,
+                BenchmarkActivity::run,
                 (),
-                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30))
-                    .try_execute_locally(true)
-                    .build(),
+                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30)).build(),
             )
             .await?;
         }
@@ -220,9 +202,9 @@ async fn ten_activity_db_load_benchmark() {
             .count();
         assert!(
             if speculative {
-                workflow_tasks < 2
+                workflow_tasks == 1
             } else {
-                workflow_tasks == 2
+                workflow_tasks == 11
             },
             "unexpected Workflow Task count for speculative={speculative}: {workflow_tasks}"
         );
