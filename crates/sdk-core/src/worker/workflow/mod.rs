@@ -774,10 +774,18 @@ impl Workflows {
                 let mut positions = Vec::new();
                 let mut commands = Vec::new();
                 for (index, item) in request.items.iter().enumerate() {
-                    if pending_positions.contains(&((index + 1) as i64)) {
-                        continue;
-                    }
                     if let Some(workflow_progress_item::Value::Command(command)) = &item.value {
+                        let requests_eager = matches!(
+                            command.attributes.as_ref(),
+                            Some(Attributes::ScheduleActivityTaskCommandAttributes(attrs))
+                                if attrs.request_eager_execution
+                        );
+                        if !local_execution::progress_item_can_request_eager(
+                            pending_positions.contains(&((index + 1) as i64)),
+                            requests_eager,
+                        ) {
+                            continue;
+                        }
                         positions.push(index);
                         commands.push(command.clone());
                     }

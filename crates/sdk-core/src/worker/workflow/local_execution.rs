@@ -106,6 +106,21 @@ pub(super) fn heartbeat_server_token(phase: &PrecommitActivityPhase) -> Option<T
     }
 }
 
+pub(super) fn progress_item_can_request_eager(
+    pending_handoff: bool,
+    request_eager_execution: bool,
+) -> bool {
+    !pending_handoff && request_eager_execution
+}
+
+pub(super) fn progress_response_is_handoff(
+    same_run: bool,
+    same_activity: bool,
+    flushing: bool,
+) -> bool {
+    same_run && same_activity && flushing
+}
+
 /// Keep enough time to submit the ordinary result if a local progress activation stalls.
 /// All active server timeouts must have more than the flush margin left.
 pub(super) fn progress_deadline_allows(

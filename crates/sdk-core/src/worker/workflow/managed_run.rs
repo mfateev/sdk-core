@@ -2117,9 +2117,11 @@ impl ManagedRun {
         let mut eager_activities = Vec::new();
         for activity in tasks {
             if let Some(route) = routes.values_mut().find(|route| {
-                route.run_id == run_id
-                    && route.activity_id == activity.activity_id
-                    && matches!(route.phase, super::PrecommitActivityPhase::Flushing)
+                local_execution::progress_response_is_handoff(
+                    route.run_id == run_id,
+                    route.activity_id == activity.activity_id,
+                    matches!(route.phase, super::PrecommitActivityPhase::Flushing),
+                )
             }) {
                 let token = TaskToken::from(activity.task_token);
                 route.phase = super::PrecommitActivityPhase::Bound(token.clone());
