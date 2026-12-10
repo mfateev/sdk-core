@@ -1,0 +1,1 @@
+Experimental Nexus workers can register one dynamic service handler to serve unregistered service names, with raw input, synchronous or workflow-backed results, cancellation, and inbound interception.

@@ -424,7 +424,52 @@ for a synchronous result, or use `client.start_workflow`
 to attach the Nexus completion callback to a typed workflow. `client.workflow_start_options`
 uses the task queue of the worker serving the Nexus request. To start on a different queue,
 build the options with `WorkflowStartOptions::new(task_queue, workflow_id)` instead.
-Nexus polling is enabled only when services are registered.
+Nexus polling is enabled when a named or dynamic service handler is registered.
+
+#### Serving unregistered Nexus service names
+
+Register one worker-wide dynamic service handler to receive start and cancel requests whose
+service name has no named registration. The handler sees the requested service and operation names
+in context and receives codec-decoded raw input. Named services take precedence, including when a
+named service has no handler for the requested operation.
+
+```rust
+use nexus_rpc::{HandlerError, HandlerErrorType};
+use temporalio_common::data_converters::RawValue;
+use temporalio_sdk::WorkerOptions;
+use temporalio_sdk::nexus::{
+    DynamicNexusServiceHandler, NexusContext, NexusOperationStartResult, TemporalNexusClient,
+    TemporalOperationError, TemporalOperationResult,
+};
+
+struct DynamicServices;
+
+#[async_trait::async_trait]
+impl DynamicNexusServiceHandler for DynamicServices {
+    async fn start(
+        &self,
+        ctx: NexusContext,
+        _client: TemporalNexusClient,
+        input: RawValue,
+    ) -> Result<NexusOperationStartResult, TemporalOperationError> {
+        match (ctx.info().service.as_str(), ctx.info().operation.as_str()) {
+            ("catalog", "echo") => Ok(TemporalOperationResult::Sync(input).into_untyped()),
+            _ => Err(HandlerError::new(
+                HandlerErrorType::NotFound,
+                "Unknown Nexus service or operation",
+            ).into()),
+        }
+    }
+}
+
+let options = WorkerOptions::new("services")
+    .register_dynamic_nexus_service(DynamicServices)?
+    .build();
+```
+
+The default cancel method handles workflow-backed Temporal operation tokens. Override it when
+the dynamic handler starts operations backed by another system. Nexus start requests may be
+retried, so derive backing execution IDs from the request ID or another stable input value.
 
 To wrap start and cancel requests across services, register a `NexusOperationInboundInterceptor`
 with `WorkerOptions::nexus_operation_inbound_interceptor`.

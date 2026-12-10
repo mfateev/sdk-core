@@ -74,7 +74,7 @@ use temporalio_common::{
     HasWorkflowDefinition,
     data_converters::{
         DataConverter, GenericPayloadConverter, NexusSerializationContext, PayloadConversionError,
-        SerializationContext, SerializationContextData, TemporalDeserializable,
+        RawValue, SerializationContext, SerializationContextData, TemporalDeserializable,
         TemporalSerializable,
     },
     error::OutgoingNexusError,
@@ -101,6 +101,19 @@ pub enum TemporalOperationResult<T> {
     Sync(T),
     /// A workflow started with [`TemporalNexusClient::start_workflow`] will complete the operation.
     Async(TemporalOperationToken<T>),
+}
+
+impl<T: InterceptorValue> TemporalOperationResult<T> {
+    /// Erase the output type while retaining the payload or asynchronous operation token.
+    pub fn into_untyped(self) -> NexusOperationStartResult {
+        match self {
+            Self::Sync(value) => TemporalOperationResult::Sync(Box::new(value)),
+            Self::Async(token) => TemporalOperationResult::Async(TemporalOperationToken {
+                token: token.token,
+                output: PhantomData,
+            }),
+        }
+    }
 }
 
 mod operation_token {
@@ -371,6 +384,9 @@ pub enum NexusRegistrationError {
     /// A service with this wire name is already registered.
     #[error("Nexus service {0} is already registered")]
     DuplicateService(String),
+    /// This worker already has a fallback for unregistered Nexus services.
+    #[error("A dynamic Nexus service handler is already registered")]
+    DuplicateDynamicService,
     /// An operation with this wire name is already registered in the service.
     #[error("Nexus operation {service}/{operation} is already registered")]
     DuplicateOperation {
@@ -389,6 +405,31 @@ pub trait TemporalNexusServiceHandler: Send + Sync + 'static {
     fn into_service_handler(
         self: Arc<Self>,
     ) -> Result<NexusServiceHandler<Self::Service>, NexusRegistrationError>;
+}
+
+/// A worker-wide handler for Nexus service names without a named registration.
+///
+/// The start handler receives codec-decoded raw input and the requested service and operation
+/// names through NexusContext::info. Named services always take precedence. The default
+/// cancellation behavior handles workflow-backed Temporal operation tokens.
+#[async_trait::async_trait]
+pub trait DynamicNexusServiceHandler: Send + Sync + 'static {
+    /// Handle a start request for an unregistered service.
+    async fn start(
+        &self,
+        context: NexusContext,
+        client: TemporalNexusClient,
+        input: RawValue,
+    ) -> Result<NexusOperationStartResult, TemporalOperationError>;
+
+    /// Handle cancellation for an operation under an unregistered service.
+    async fn cancel(
+        &self,
+        input: NexusOperationCancelInput,
+        client: Client,
+    ) -> Result<(), TemporalOperationError> {
+        cancel_workflow_operation(input, client).await
+    }
 }
 
 /// Typed registry associating Nexus operation markers with async handlers.
@@ -536,62 +577,124 @@ impl<S: NexusService> NexusServiceHandler<S> {
                                 },
                             )
                             .await?;
-                            Ok(match result {
-                                TemporalOperationResult::Sync(value) => {
-                                    TemporalOperationResult::Sync(
-                                        Box::new(value) as Box<dyn InterceptorValue>
-                                    )
-                                }
-                                TemporalOperationResult::Async(token) => {
-                                    TemporalOperationResult::Async(TemporalOperationToken {
-                                        token: token.token,
-                                        output: PhantomData,
-                                    })
-                                }
-                            })
+                            Ok(result.into_untyped())
                         }
                         .boxed()
                     });
                     let result = call_start_interceptors(interceptors, input, start).await?;
-                    let links = mem::take(&mut *outbound_links.lock())
-                        .into_iter()
-                        .filter_map(|link| match workflow_event_link_to_nexus(link) {
-                            Ok(link) => link,
-                            Err(error) => {
-                                tracing::warn!(%error, "Ignoring invalid workflow link in Nexus response");
-                                None
-                            }
-                        })
-                        .collect();
-                    match result {
-                        TemporalOperationResult::Sync(output) => {
-                            let payload = output.serialize_payload(&SerializationContext::new(
-                                &serialization_context(),
-                                converter.payload_converter(),
-                            ))?;
-                            Ok(start_operation_response::Variant::SyncSuccess(
-                                start_operation_response::Sync {
-                                    payload: Some(payload),
-                                    links,
-                                },
-                            ))
-                        }
-                        TemporalOperationResult::Async(token) => {
-                            Ok(start_operation_response::Variant::AsyncSuccess(
-                                #[allow(deprecated)]
-                                start_operation_response::Async {
-                                    operation_id: token.token.clone(),
-                                    operation_token: token.token,
-                                    links,
-                                },
-                            ))
-                        }
-                    }
+                    start_result_to_variant(result, &outbound_links, &converter)
                 }
                 .boxed()
             }),
         );
         Ok(self)
+    }
+}
+
+fn dynamic_operation_handler(handler: Arc<dyn DynamicNexusServiceHandler>) -> OperationHandler {
+    Arc::new(move |context, client, converter, interceptors| {
+        let handler = handler.clone();
+        async move {
+            let payload = client.request.payload.clone().unwrap_or_default();
+            let mut decoded = converter
+                .codec()
+                .decode(&serialization_context(), vec![payload])
+                .await
+                .map_err(TemporalOperationError::input_codec_error)?;
+            let payload = decoded
+                .pop()
+                .filter(|_| decoded.is_empty())
+                .ok_or_else(|| {
+                    HandlerError::new(
+                        HandlerErrorType::Internal,
+                        "Payload codec must return exactly one Nexus input payload",
+                    )
+                })?;
+            let outbound_links = client.outbound_links.clone();
+            let input = NexusOperationStartInput {
+                context,
+                input: Box::new(RawValue::new(vec![payload])),
+            };
+            let start = Next::new(move |input: NexusOperationStartInput| {
+                async move {
+                    let raw = *input
+                        .input
+                        .downcast::<RawValue>()
+                        .expect("Dynamic Nexus service input is a RawValue");
+                    let request_links = caller_links_from_nexus(&client.request.links)
+                        .filter_map(|link| match link {
+                            Ok(link) => Some(link),
+                            Err(error) => {
+                                tracing::warn!(%error, "Ignoring invalid inbound Nexus link");
+                                None
+                            }
+                        })
+                        .collect();
+                    temporalio_client::__internal::scope_nexus_links(
+                        client.client,
+                        client.request.request_id.clone(),
+                        request_links,
+                        client.outbound_links.clone(),
+                        |scoped_client| {
+                            handler.start(
+                                input.context,
+                                TemporalNexusClient {
+                                    client: scoped_client,
+                                    ..client
+                                },
+                                raw,
+                            )
+                        },
+                    )
+                    .await
+                }
+                .boxed()
+            });
+            let result = call_start_interceptors(interceptors, input, start).await?;
+            start_result_to_variant(result, &outbound_links, &converter)
+        }
+        .boxed()
+    })
+}
+
+fn start_result_to_variant(
+    result: NexusOperationStartResult,
+    outbound_links: &Arc<Mutex<Vec<Link>>>,
+    converter: &DataConverter,
+) -> Result<start_operation_response::Variant, TemporalOperationError> {
+    let links = mem::take(&mut *outbound_links.lock())
+        .into_iter()
+        .filter_map(|link| match workflow_event_link_to_nexus(link) {
+            Ok(link) => link,
+            Err(error) => {
+                tracing::warn!(%error, "Ignoring invalid workflow link in Nexus response");
+                None
+            }
+        })
+        .collect();
+    match result {
+        TemporalOperationResult::Sync(output) => {
+            let payload = output.serialize_payload(&SerializationContext::new(
+                &serialization_context(),
+                converter.payload_converter(),
+            ))?;
+            Ok(start_operation_response::Variant::SyncSuccess(
+                start_operation_response::Sync {
+                    payload: Some(payload),
+                    links,
+                },
+            ))
+        }
+        TemporalOperationResult::Async(token) => {
+            Ok(start_operation_response::Variant::AsyncSuccess(
+                #[allow(deprecated)]
+                start_operation_response::Async {
+                    operation_id: token.token.clone(),
+                    operation_token: token.token,
+                    links,
+                },
+            ))
+        }
     }
 }
 
@@ -831,6 +934,8 @@ type OperationHandler = Arc<
 #[derive(Clone, Default)]
 pub(crate) struct NexusServices {
     operations: HashMap<String, HashMap<String, OperationHandler>>,
+    dynamic_service: Option<Arc<dyn DynamicNexusServiceHandler>>,
+    dynamic_operation: Option<OperationHandler>,
     interceptors: Vec<Arc<dyn NexusOperationInboundInterceptor>>,
 }
 
@@ -844,7 +949,7 @@ impl std::fmt::Debug for NexusServices {
 
 impl NexusServices {
     pub(crate) fn is_empty(&self) -> bool {
-        self.operations.is_empty()
+        self.operations.is_empty() && self.dynamic_service.is_none()
     }
 
     pub(crate) fn interceptor(&mut self, interceptor: Arc<dyn NexusOperationInboundInterceptor>) {
@@ -867,13 +972,28 @@ impl NexusServices {
         Ok(())
     }
 
+    pub(crate) fn register_dynamic<H: DynamicNexusServiceHandler>(
+        &mut self,
+        handler: H,
+    ) -> Result<(), NexusRegistrationError> {
+        if self.dynamic_service.is_some() {
+            return Err(NexusRegistrationError::DuplicateDynamicService);
+        }
+        let handler: Arc<dyn DynamicNexusServiceHandler> = Arc::new(handler);
+        self.dynamic_operation = Some(dynamic_operation_handler(handler.clone()));
+        self.dynamic_service = Some(handler);
+        Ok(())
+    }
+
     fn operation(&self, service: &str, operation: &str) -> Result<&OperationHandler, HandlerError> {
-        let operations = self.operations.get(service).ok_or_else(|| {
-            HandlerError::new(
-                HandlerErrorType::NotFound,
-                format!("Unknown Nexus service {service:?}"),
-            )
-        })?;
+        let Some(operations) = self.operations.get(service) else {
+            return self.dynamic_operation.as_ref().ok_or_else(|| {
+                HandlerError::new(
+                    HandlerErrorType::NotFound,
+                    format!("Unknown Nexus service {service:?}"),
+                )
+            });
+        };
         operations.get(operation).ok_or_else(|| {
             HandlerError::new(
                 HandlerErrorType::NotFound,
@@ -1026,6 +1146,11 @@ async fn dispatch(
             .map(start_status)
         }
         Some(request::Variant::CancelOperation(cancel)) => {
+            let dynamic_service = if services.operations.contains_key(&cancel.service) {
+                None
+            } else {
+                services.dynamic_service.clone()
+            };
             services.operation(&cancel.service, &cancel.operation)?;
             let input = NexusOperationCancelInput {
                 headers: request.header,
@@ -1038,22 +1163,11 @@ async fn dispatch(
             };
             let cancel = Next::new(move |input: NexusOperationCancelInput| {
                 async move {
-                    let token = WorkflowOperationToken::decode_token(input.operation_token())?;
-                    if token.namespace != client.namespace() {
-                        return Err(TemporalOperationError::handler(
-                            "BAD_REQUEST",
-                            "Operation token targets a different namespace",
-                            false,
-                        ));
+                    if let Some(handler) = dynamic_service {
+                        handler.cancel(input, client).await
+                    } else {
+                        cancel_workflow_operation(input, client).await
                     }
-                    WorkflowExecutionInfo::builder()
-                        .namespace(token.namespace)
-                        .workflow_id(token.workflow_id)
-                        .build()
-                        .bind_untyped(client)
-                        .cancel(WorkflowCancelOptions::default())
-                        .await
-                        .map_err(TemporalOperationError::from)
                 }
                 .boxed()
             });
@@ -1079,6 +1193,28 @@ async fn dispatch(
             false,
         )),
     }
+}
+
+async fn cancel_workflow_operation(
+    input: NexusOperationCancelInput,
+    client: Client,
+) -> Result<(), TemporalOperationError> {
+    let token = WorkflowOperationToken::decode_token(input.operation_token())?;
+    if token.namespace != client.namespace() {
+        return Err(TemporalOperationError::handler(
+            "BAD_REQUEST",
+            "Operation token targets a different namespace",
+            false,
+        ));
+    }
+    WorkflowExecutionInfo::builder()
+        .namespace(token.namespace)
+        .workflow_id(token.workflow_id)
+        .build()
+        .bind_untyped(client)
+        .cancel(WorkflowCancelOptions::default())
+        .await
+        .map_err(TemporalOperationError::from)
 }
 
 fn call_start_interceptors<'a>(
@@ -1767,6 +1903,285 @@ mod tests {
             }
         });
         futures_util::future::join_all(requests).await;
+    }
+
+    #[derive(Clone, Default)]
+    struct DynamicHandlers {
+        starts: Arc<Mutex<Vec<(String, String, String)>>>,
+        cancels: Arc<Mutex<Vec<(String, String, String)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DynamicNexusServiceHandler for DynamicHandlers {
+        async fn start(
+            &self,
+            context: NexusContext,
+            _client: TemporalNexusClient,
+            input: RawValue,
+        ) -> Result<NexusOperationStartResult, TemporalOperationError> {
+            let info = context.info();
+            self.starts.lock().push((
+                info.service.clone(),
+                info.operation.clone(),
+                info.request_id.clone(),
+            ));
+            if info.service == "missing" {
+                return Err(HandlerError::new(
+                    HandlerErrorType::NotFound,
+                    "Unknown dynamic service",
+                )
+                .into());
+            }
+            if info.service == "async" {
+                return Ok(
+                    TemporalOperationResult::Async(TemporalOperationToken::<String> {
+                        token: "dynamic-token".to_owned(),
+                        output: PhantomData,
+                    })
+                    .into_untyped(),
+                );
+            }
+            Ok(TemporalOperationResult::Sync(input).into_untyped())
+        }
+
+        async fn cancel(
+            &self,
+            input: NexusOperationCancelInput,
+            _client: Client,
+        ) -> Result<(), TemporalOperationError> {
+            self.cancels
+                .lock()
+                .push((input.service, input.operation, input.operation_token));
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct DynamicInterceptor {
+        starts: Arc<AtomicUsize>,
+        cancels: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl NexusOperationInboundInterceptor for DynamicInterceptor {
+        async fn start_operation<'a>(
+            &'a self,
+            input: NexusOperationStartInput,
+            next: Next<'a, NexusOperationStartInput, NexusOperationStartOutput<'a>>,
+        ) -> Result<NexusOperationStartResult, TemporalOperationError> {
+            assert!(input.input_ref::<RawValue>().is_some());
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            next.run(input).await
+        }
+
+        async fn cancel_operation<'a>(
+            &'a self,
+            input: NexusOperationCancelInput,
+            next: Next<'a, NexusOperationCancelInput, NexusOperationCancelOutput<'a>>,
+        ) -> Result<(), TemporalOperationError> {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+            next.run(input).await
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_service_routes_unknown_services_and_preserves_named_precedence() {
+        let dynamic = DynamicHandlers::default();
+        let interceptor = DynamicInterceptor::default();
+        let mut services = NexusServices::default();
+        services.register_dynamic(dynamic.clone()).unwrap();
+        services.register(service()).unwrap();
+        services.interceptor(Arc::new(interceptor.clone()));
+        let converter = DataConverter::default();
+        let payload = converter
+            .to_payload(&serialization_context(), &"input".to_owned())
+            .await
+            .unwrap();
+        let client = client().await;
+
+        for service_name in ["catalog", "billing"] {
+            let status = dispatch(
+                services.clone(),
+                client.clone(),
+                converter.clone(),
+                Some(proto::Request {
+                    variant: Some(request::Variant::StartOperation(
+                        proto::StartOperationRequest {
+                            service: service_name.to_owned(),
+                            operation: "lookup".to_owned(),
+                            request_id: format!("request-{service_name}"),
+                            payload: Some(payload.clone()),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                }),
+                task_context(),
+            )
+            .await
+            .unwrap();
+            let nexus_task_completion::Status::Completed(proto::Response {
+                variant:
+                    Some(response::Variant::StartOperation(proto::StartOperationResponse {
+                        variant: Some(start_operation_response::Variant::SyncSuccess(output)),
+                    })),
+            }) = status
+            else {
+                panic!("expected synchronous dynamic service result");
+            };
+            assert_eq!(output.payload, Some(payload.clone()));
+        }
+
+        let async_status = dispatch(
+            services.clone(),
+            client.clone(),
+            converter.clone(),
+            Some(proto::Request {
+                variant: Some(request::Variant::StartOperation(
+                    proto::StartOperationRequest {
+                        service: "async".to_owned(),
+                        operation: "lookup".to_owned(),
+                        payload: Some(payload.clone()),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }),
+            task_context(),
+        )
+        .await
+        .unwrap();
+        let nexus_task_completion::Status::Completed(proto::Response {
+            variant:
+                Some(response::Variant::StartOperation(proto::StartOperationResponse {
+                    variant: Some(start_operation_response::Variant::AsyncSuccess(output)),
+                })),
+        }) = async_status
+        else {
+            panic!("expected asynchronous dynamic service result");
+        };
+        assert_eq!(output.operation_token, "dynamic-token");
+
+        let status = dispatch(
+            services.clone(),
+            client.clone(),
+            converter.clone(),
+            Some(proto::Request {
+                variant: Some(request::Variant::CancelOperation(
+                    proto::CancelOperationRequest {
+                        service: "catalog".to_owned(),
+                        operation: "lookup".to_owned(),
+                        operation_token: "opaque-token".to_owned(),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }),
+            task_context(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            status,
+            nexus_task_completion::Status::Completed(proto::Response {
+                variant: Some(response::Variant::CancelOperation(_)),
+            })
+        ));
+
+        let missing = dispatch(
+            services.clone(),
+            client.clone(),
+            converter.clone(),
+            Some(proto::Request {
+                variant: Some(request::Variant::StartOperation(
+                    proto::StartOperationRequest {
+                        service: "missing".to_owned(),
+                        operation: "lookup".to_owned(),
+                        payload: Some(payload.clone()),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }),
+            task_context(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(missing, TemporalOperationError::Handler(_)));
+
+        let named_unknown_operation = dispatch(
+            services,
+            client,
+            converter,
+            Some(proto::Request {
+                variant: Some(request::Variant::StartOperation(
+                    proto::StartOperationRequest {
+                        service: Payments::name().to_owned(),
+                        operation: "unknown".to_owned(),
+                        payload: Some(payload),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }),
+            task_context(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            named_unknown_operation
+                .to_string()
+                .contains("Unknown Nexus operation")
+        );
+        assert_eq!(
+            &*dynamic.starts.lock(),
+            &[
+                (
+                    "catalog".to_owned(),
+                    "lookup".to_owned(),
+                    "request-catalog".to_owned()
+                ),
+                (
+                    "billing".to_owned(),
+                    "lookup".to_owned(),
+                    "request-billing".to_owned()
+                ),
+                ("async".to_owned(), "lookup".to_owned(), String::new()),
+                ("missing".to_owned(), "lookup".to_owned(), String::new()),
+            ]
+        );
+        assert_eq!(
+            &*dynamic.cancels.lock(),
+            &[(
+                "catalog".to_owned(),
+                "lookup".to_owned(),
+                "opaque-token".to_owned()
+            )]
+        );
+        assert_eq!(interceptor.starts.load(Ordering::SeqCst), 4);
+        assert_eq!(interceptor.cancels.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dynamic_service_alone_enables_nexus_polling_and_rejects_duplicates() {
+        let mut options = WorkerOptions::new("services")
+            .register_dynamic_nexus_service(DynamicHandlers::default())
+            .unwrap()
+            .build();
+        assert!(matches!(
+            options.register_dynamic_nexus_service(DynamicHandlers::default()),
+            Err(NexusRegistrationError::DuplicateDynamicService),
+        ));
+        let config = options
+            .to_core_options(
+                "test".to_owned(),
+                "test".to_owned(),
+                &DataConverter::default(),
+            )
+            .unwrap();
+        assert!(config.task_types.enable_nexus);
+        assert!(!config.task_types.enable_workflows);
+        assert!(!config.task_types.enable_remote_activities);
     }
 
     #[test]

@@ -423,6 +423,16 @@ impl<S: worker_options_builder::State> WorkerOptionsBuilder<S> {
         Ok(self)
     }
 
+    /// Register a handler for Nexus service names without a named registration.
+    #[cfg(feature = "experimental")]
+    pub fn register_dynamic_nexus_service(
+        mut self,
+        handler: impl nexus::DynamicNexusServiceHandler,
+    ) -> Result<Self, nexus::NexusRegistrationError> {
+        self.nexus_services.register_dynamic(handler)?;
+        Ok(self)
+    }
+
     /// Intercept experimental Nexus start and cancel requests.
     #[cfg(feature = "experimental")]
     pub fn nexus_operation_inbound_interceptor<I: nexus::NexusOperationInboundInterceptor>(
@@ -610,6 +620,15 @@ impl WorkerOptions {
         handler: impl nexus::TemporalNexusServiceHandler,
     ) -> Result<(), nexus::NexusRegistrationError> {
         self.nexus_services.register(handler)
+    }
+
+    /// Register a handler for Nexus service names without a named registration.
+    #[cfg(feature = "experimental")]
+    pub fn register_dynamic_nexus_service(
+        &mut self,
+        handler: impl nexus::DynamicNexusServiceHandler,
+    ) -> Result<(), nexus::NexusRegistrationError> {
+        self.nexus_services.register_dynamic(handler)
     }
 
     /// Intercept experimental Nexus start and cancel requests.
